@@ -594,7 +594,7 @@ impl AppBuilder {
         self.router.routes()
     }
 
-    /// Build the app and serve it until Ctrl-C — a shorthand for
+    /// Build the app and serve it until Ctrl-C or SIGTERM — a shorthand for
     /// `self.build().start().await`. Binds a socket, so it does not return until
     /// shutdown.
     ///
@@ -727,7 +727,7 @@ impl AppBuilder {
         self
     }
 
-    /// Serve on a Unix domain socket until Ctrl-C.
+    /// Serve on a Unix domain socket until Ctrl-C or SIGTERM.
     ///
     /// See [`engine::serve_unix`](crate::engine::serve_unix). Unix only.
     #[cfg(unix)]
@@ -996,8 +996,8 @@ impl App {
     }
 
     /// Bind the configured address — plus anything [`AppBuilder::bind`] added —
-    /// and serve until Ctrl-C (SIGINT), then drain in-flight connections
-    /// gracefully. Does not return until shutdown.
+    /// and serve until Ctrl-C (SIGINT) or, on Unix, SIGTERM, then drain
+    /// in-flight connections gracefully. Does not return until shutdown.
     ///
     /// # Errors
     ///
@@ -1014,15 +1014,12 @@ impl App {
     /// # }
     /// ```
     pub async fn start(self) -> std::io::Result<()> {
-        self.start_with_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+        self.start_with_shutdown(shutdown_signal()).await
     }
 
     /// Bind and serve until the provided `shutdown` future resolves, then drain
-    /// gracefully. Use this to wire a custom shutdown signal (e.g. in tests, or
-    /// to combine SIGTERM with SIGINT).
+    /// gracefully. Use this to wire a custom shutdown signal, for example in
+    /// tests.
     ///
     /// Serves every address [`AppBuilder::bind`] registered as well as the
     /// configured `host:port`; a bind failure on any one of them aborts the
@@ -1093,16 +1090,14 @@ impl App {
         crate::engine::serve_on(self, listener, shutdown).await
     }
 
-    /// Serve on a Unix domain socket until Ctrl-C, then drain.
+    /// Serve on a Unix domain socket until Ctrl-C or SIGTERM, then drain.
     #[cfg(unix)]
     pub async fn start_unix(self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        crate::engine::serve_unix(self, path, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+        crate::engine::serve_unix(self, path, shutdown_signal()).await
     }
 
-    /// Serve with one single-threaded runtime per worker, until Ctrl-C. Blocks
+    /// Serve with one single-threaded runtime per worker, until Ctrl-C or, on
+    /// Unix, SIGTERM. Blocks
     /// the calling thread and builds its own runtimes, so call it from a plain
     /// `fn main` — **not** from inside `#[tokio::main]`.
     ///
@@ -1162,9 +1157,7 @@ impl App {
             n => n,
         };
         let addrs = self.bind_addrs()?;
-        crate::engine::serve_sharded(self, addrs, workers, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        crate::engine::serve_sharded(self, addrs, workers, shutdown_signal())
     }
 
     /// Consumes the handle rather than borrowing it, so the `Arc<AppInner>` the
@@ -1175,6 +1168,26 @@ impl App {
     async fn run_pipeline(self, call: Call) -> Response {
         Next::new(self.inner).run(call).await
     }
+}
+
+/// Resolves on Ctrl-C (SIGINT), or on Unix also on SIGTERM, which is what
+/// `docker stop`, Kubernetes and systemd send.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(e) => tracing::warn!(error = %e, "SIGTERM will not drain the server"),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Whether a lookup actually found a handler.

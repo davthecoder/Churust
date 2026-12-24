@@ -13,6 +13,14 @@ whole set.
 
 ## [Unreleased]
 
+### Fixed
+
+- **SIGTERM now drains the server.** `start`, `run_sharded` and `start_unix`
+  only listened for Ctrl-C, so `docker stop`, Kubernetes and systemd cut
+  in-flight requests, or waited for SIGKILL when the server was PID 1.
+  `start_with_shutdown` and `start_on` are unchanged: they stop on the future
+  they are given.
+
 ### Security
 
 - **`Auth::jwt_hs256` accepted tokens that were not yet valid, and an empty
@@ -25,7 +33,8 @@ whole set.
   visitor out, recreated the record under the same identifier, so a stolen or
   old cookie started working again. An existing session is now only updated if
   its record is still there (`SET ... XX`); otherwise nothing is written and no
-  cookie is reissued.
+  cookie is reissued. The same holds for `Session::rotate`: if the record being
+  rotated is already gone, its contents are not copied to a new identifier.
 
 - **`run_sharded` served TLS ports in plaintext.** The sharded engine added in
   this cycle is a second accept path, and it was written without the TLS branch

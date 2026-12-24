@@ -62,6 +62,11 @@ const DEFAULT_TTL: u64 = 24 * 60 * 60;
 /// What every key is prefixed with, so a shared Redis stays legible.
 const DEFAULT_PREFIX: &str = "churust:session:";
 
+/// Set by `load` to the identifier it read. `Session::rotate` removes
+/// [`SESSION_ID_KEY`] but not this, which is how `store` tells a loaded session
+/// from a new one that merely arrived with a stale cookie. Never written out.
+const LOADED_KEY: &str = "__churust_redis_loaded";
+
 /// The key/value operations a session store needs.
 ///
 /// Private on purpose: it exists so the store's own logic can be tested without
@@ -74,9 +79,10 @@ trait Backend: Send + Sync + 'static {
     /// Write only if the key still exists. `false` means nothing was written.
     async fn replace(&self, key: &str, value: &str, ttl: u64) -> bool;
     async fn touch(&self, key: &str, ttl: u64);
-    /// Whether the key is known to be gone. `false` means the command did not
-    /// get through, which the store must not mistake for a revocation.
-    async fn del(&self, key: &str) -> bool;
+    /// `Some(true)` if this call removed the key, `Some(false)` if it was
+    /// already absent, `None` if the command did not get through, which the
+    /// store must not mistake for a revocation.
+    async fn del(&self, key: &str) -> Option<bool>;
 }
 
 /// A [`SessionStore`] that keeps session contents in Redis.
@@ -216,6 +222,7 @@ impl SessionStore for RedisStore {
         // Put the identifier back so `store` knows which record it is
         // replacing, and so `Session::rotate` has something to remove.
         data.insert(SESSION_ID_KEY.to_string(), raw.to_string());
+        data.insert(LOADED_KEY.to_string(), raw.to_string());
         Some(data)
     }
 
@@ -227,9 +234,9 @@ impl SessionStore for RedisStore {
         // An emptied session is a logout. Delete the record rather than writing
         // an empty one: the point of a server-side store is that the withdrawal
         // is real, not advisory.
-        if data.is_empty() {
+        if data.keys().all(|k| k == LOADED_KEY) {
             if let Some(old) = previous.filter(|raw| is_well_formed(raw)) {
-                if !self.backend.del(&self.key(old)).await {
+                if self.backend.del(&self.key(old)).await.is_none() {
                     return Err(revocation_failed());
                 }
             }
@@ -249,8 +256,16 @@ impl SessionStore for RedisStore {
             // fixation defence this delete *is* did not happen. Better to fail
             // the privilege change than to complete it and leave the attacker
             // holding a session the victim's browser has already moved on from.
-            if !self.backend.del(&self.key(old)).await {
+            let Some(removed) = self.backend.del(&self.key(old)).await else {
                 return Err(revocation_failed());
+            };
+            // A loaded record that is no longer there was logged out (or
+            // expired) while this request ran. Writing its contents under the
+            // new identifier would undo that. `DEL` is atomic, so of two racing
+            // requests only one sees the record. A retried `DEL` whose first
+            // reply was lost also lands here, which fails closed.
+            if !removed && data.get(LOADED_KEY).map(String::as_str) == Some(old) {
+                return Ok(None);
             }
         }
 
@@ -258,6 +273,7 @@ impl SessionStore for RedisStore {
         // one more thing that can disagree with itself.
         let mut payload = data.clone();
         payload.remove(SESSION_ID_KEY);
+        payload.remove(LOADED_KEY);
         let Ok(encoded) = serde_json::to_string(&payload) else {
             return Ok(None);
         };
@@ -401,13 +417,14 @@ impl Backend for RedisBackend {
         let _ = self.run::<()>(redis::cmd("EXPIRE").arg(key).arg(ttl)).await;
     }
 
-    async fn del(&self, key: &str) -> bool {
+    async fn del(&self, key: &str) -> Option<bool> {
         // `run` already retried once and redialled in between, so a `None` here
         // means the key's fate is genuinely unknown, not merely that the socket
-        // blinked. Redis answers `DEL` with the number of keys removed and zero
-        // is a perfectly good answer — the record had already expired — so it
-        // is the command failing, not the count, that this reports.
-        self.run::<()>(redis::cmd("DEL").arg(key)).await.is_some()
+        // blinked. Redis answers `DEL` with the number of keys removed; zero is
+        // a perfectly good answer, the record had already gone.
+        self.run::<i64>(redis::cmd("DEL").arg(key))
+            .await
+            .map(|removed| removed > 0)
     }
 }
 
@@ -469,9 +486,10 @@ mod tests {
             }
         }
 
-        async fn del(&self, key: &str) -> bool {
+        async fn del(&self, key: &str) -> Option<bool> {
+            let existed = self.live(key).is_some();
             self.entries.lock().unwrap().remove(key);
-            true
+            Some(existed)
         }
     }
 
@@ -512,8 +530,8 @@ mod tests {
             self.0.touch(key, ttl).await
         }
 
-        async fn del(&self, _key: &str) -> bool {
-            false
+        async fn del(&self, _key: &str) -> Option<bool> {
+            None
         }
     }
 
@@ -630,6 +648,59 @@ mod tests {
             "a withdrawn session must not be handed back to the visitor"
         );
         assert!(store.load(&id).await.is_none(), "the logout was undone");
+        assert_eq!(backend.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rotation_that_outlives_a_logout_does_not_revive_the_session() {
+        let (store, backend) = store();
+        let id = store
+            .store(&data(&[("user", "ana")]), None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // What `Session::rotate` leaves behind, on a request that was still
+        // running when the visitor logged out.
+        let mut rotated = store.load(&id).await.unwrap();
+        rotated.remove(SESSION_ID_KEY);
+        store.store(&BTreeMap::new(), Some(&id)).await.unwrap();
+
+        let reissued = store.store(&rotated, Some(&id)).await;
+
+        assert!(
+            matches!(reissued, Ok(None)),
+            "the withdrawn data must not come back under a new id"
+        );
+        assert_eq!(backend.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_login_with_an_expired_cookie_still_gets_a_session() {
+        let (store, backend) = store();
+        // Nothing loaded, so nothing was withdrawn under this request's feet.
+        let id = store
+            .store(&data(&[("user", "ana")]), Some(&new_id()))
+            .await
+            .unwrap();
+        assert!(id.is_some());
+        assert_eq!(backend.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rotating_to_an_empty_session_still_deletes_it() {
+        let (store, backend) = store();
+        let id = store
+            .store(&data(&[("user", "ana")]), None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut emptied = store.load(&id).await.unwrap();
+        emptied.remove(SESSION_ID_KEY);
+        emptied.remove("user");
+
+        assert!(matches!(store.store(&emptied, Some(&id)).await, Ok(None)));
         assert_eq!(backend.len(), 0);
     }
 
