@@ -10,7 +10,7 @@ features. Enable only what you need.
 | [JSON](json.md) | `json` | `ContentNegotiation`, `Json<T>` |
 | [Logging](logging.md) | `logging` | `CallLogging` |
 | [CORS](cors.md) | `cors` | `Cors` |
-| [Auth](auth.md) | `auth` | `Auth::bearer` / `basic` / `jwt` |
+| [Auth](auth.md) | `auth` | `Auth::bearer` / `basic` / `jwt_hs256` |
 | [Rate limit](ratelimit.md) | `ratelimit` | `RateLimit` |
 | [Compression](compression.md) | `compression` | `Compression` |
 | [Templates](templates.md) | `templates` | `Templates` + `Renderer` |

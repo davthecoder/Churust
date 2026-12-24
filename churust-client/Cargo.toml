@@ -8,7 +8,6 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 description = "HTTP client for the Churust web framework: pooled connections, JSON helpers, optional rustls."
 

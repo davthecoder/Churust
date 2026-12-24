@@ -71,6 +71,8 @@ const DEFAULT_PREFIX: &str = "churust:session:";
 trait Backend: Send + Sync + 'static {
     async fn get(&self, key: &str) -> Option<String>;
     async fn set(&self, key: &str, value: &str, ttl: u64);
+    /// Write only if the key still exists. `false` means nothing was written.
+    async fn replace(&self, key: &str, value: &str, ttl: u64) -> bool;
     async fn touch(&self, key: &str, ttl: u64);
     /// Whether the key is known to be gone. `false` means the command did not
     /// get through, which the store must not mistake for a revocation.
@@ -235,10 +237,7 @@ impl SessionStore for RedisStore {
         }
 
         let carried = data.get(SESSION_ID_KEY).filter(|id| is_well_formed(id));
-        let id = match carried {
-            Some(id) => id.clone(),
-            None => new_id(),
-        };
+        let id = carried.cloned().unwrap_or_else(new_id);
 
         // A rotated session (`Session::rotate`, which `Identity::login` calls)
         // arrives without its identifier, so a new one was just minted above.
@@ -267,7 +266,17 @@ impl SessionStore for RedisStore {
         // again, which is the degradation this store promises when Redis is
         // unwell. Only a failed *withdrawal* is worth a response, because that
         // one leaves a credential alive that somebody asked to have killed.
-        self.backend.set(&self.key(&id), &encoded, self.ttl).await;
+        let key = self.key(&id);
+        if carried.is_some() {
+            // An existing record is only ever updated, never recreated: if it
+            // has gone, another request logged this visitor out (or it expired)
+            // while this one was running, and writing would undo that.
+            if !self.backend.replace(&key, &encoded, self.ttl).await {
+                return Ok(None);
+            }
+        } else {
+            self.backend.set(&key, &encoded, self.ttl).await;
+        }
         Ok(Some(id))
     }
 }
@@ -373,6 +382,21 @@ impl Backend for RedisBackend {
             .await;
     }
 
+    async fn replace(&self, key: &str, value: &str, ttl: u64) -> bool {
+        // XX: set only if the key exists. Redis answers nil when it does not.
+        self.run::<Option<String>>(
+            redis::cmd("SET")
+                .arg(key)
+                .arg(value)
+                .arg("EX")
+                .arg(ttl)
+                .arg("XX"),
+        )
+        .await
+        .flatten()
+        .is_some()
+    }
+
     async fn touch(&self, key: &str, ttl: u64) {
         let _ = self.run::<()>(redis::cmd("EXPIRE").arg(key).arg(ttl)).await;
     }
@@ -431,6 +455,14 @@ mod tests {
             );
         }
 
+        async fn replace(&self, key: &str, value: &str, ttl: u64) -> bool {
+            let exists = self.live(key).is_some();
+            if exists {
+                self.set(key, value, ttl).await;
+            }
+            exists
+        }
+
         async fn touch(&self, key: &str, ttl: u64) {
             if let Some(entry) = self.entries.lock().unwrap().get_mut(key) {
                 entry.1 = Instant::now() + Duration::from_secs(ttl);
@@ -470,6 +502,10 @@ mod tests {
 
         async fn set(&self, key: &str, value: &str, ttl: u64) {
             self.0.set(key, value, ttl).await
+        }
+
+        async fn replace(&self, key: &str, value: &str, ttl: u64) -> bool {
+            self.0.replace(key, value, ttl).await
         }
 
         async fn touch(&self, key: &str, ttl: u64) {
@@ -570,6 +606,31 @@ mod tests {
             store.load(&id).await.is_none(),
             "a cookie copied before logout must stop working"
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_outlives_a_logout_does_not_revive_the_session() {
+        let (store, backend) = store();
+        let id = store
+            .store(&data(&[("user", "ana")]), None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // One request loads the session and is still working when another logs
+        // the visitor out.
+        let mut in_flight = store.load(&id).await.unwrap();
+        store.store(&BTreeMap::new(), Some(&id)).await.unwrap();
+        in_flight.insert("theme".into(), "dark".into());
+
+        let reissued = store.store(&in_flight, Some(&id)).await;
+
+        assert!(
+            matches!(reissued, Ok(None)),
+            "a withdrawn session must not be handed back to the visitor"
+        );
+        assert!(store.load(&id).await.is_none(), "the logout was undone");
+        assert_eq!(backend.len(), 0);
     }
 
     #[tokio::test]

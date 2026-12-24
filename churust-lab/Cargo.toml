@@ -8,7 +8,6 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme.workspace = true
 description = "Experimental extractors and middleware for Churust. Never reaches 1.0; expect breaking changes on most releases."
 

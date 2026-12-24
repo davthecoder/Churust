@@ -15,6 +15,18 @@ whole set.
 
 ### Security
 
+- **`Auth::jwt_hs256` accepted tokens that were not yet valid, and an empty
+  secret.** A future `nbf` claim is now rejected, and an empty secret panics at
+  construction: with one, anyone could sign a token. New `Jwt::issuer` and
+  `Jwt::audience` restrict which tokens are accepted, and require the claim.
+
+- **A concurrent request could undo a `RedisStore` logout.** A request that
+  loaded a session, and finished writing it after another request had logged the
+  visitor out, recreated the record under the same identifier, so a stolen or
+  old cookie started working again. An existing session is now only updated if
+  its record is still there (`SET ... XX`); otherwise nothing is written and no
+  cookie is reissued.
+
 - **`run_sharded` served TLS ports in plaintext.** The sharded engine added in
   this cycle is a second accept path, and it was written without the TLS branch
   the shared one has. An application that configured `.tls(cert, key)` and then

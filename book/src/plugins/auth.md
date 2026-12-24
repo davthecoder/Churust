@@ -61,9 +61,16 @@ order.
 
 ## JWT
 
-`Auth::jwt(...)` validates JWTs and exposes claims as the principal. See
-[docs.rs/churust-auth](https://docs.rs/churust-auth) for the builder and claim
-types.
+`Auth::jwt_hs256` validates HS256 JWTs and exposes the claims as the principal:
+
+```rust,ignore
+.install(Auth::jwt_hs256::<Claims>(secret).issuer("my-issuer").audience("my-api"))
+```
+
+`exp` is required, and a future `nbf` is rejected. `issuer` and `audience` are
+optional; once set, a token must carry a matching claim. A token with an `aud`
+claim is rejected if no audience is set. An empty secret panics at startup; use
+at least 32 random bytes.
 
 ## Login / logout layer
 

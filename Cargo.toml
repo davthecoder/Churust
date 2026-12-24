@@ -30,7 +30,6 @@ authors = ["David Cruz Anaya <david.cruz@davthecoder.com>"]
 keywords = ["web", "framework", "http", "ktor", "async"]
 categories = ["web-programming::http-server", "asynchronous", "network-programming"]
 repository = "https://github.com/davthecoder/Churust"
-homepage = "https://github.com/davthecoder/Churust"
 readme = "README.md"
 
 # Churust contains no `unsafe` anywhere, and this is what keeps that true rather
@@ -67,9 +66,6 @@ churust-templates = { path = "churust-templates", version = "0.3.3" }
 churust-redis = { path = "churust-redis", version = "0.3.3" }
 churust-client = { path = "churust-client", version = "0.3.3" }
 churust-openapi = { path = "churust-openapi", version = "0.3.3" }
-# Shares the workspace version despite never promising 1.0 — see the crate docs
-# for why, and for when that must be revisited.
-churust-lab = { path = "churust-lab", version = "0.3.3" }
 
 # Only the features Churust actually uses, audited against every `tokio::` path
 # in the workspace: rt-multi-thread (the `main` macro, `Runtime`), net
