@@ -13,7 +13,52 @@ whole set.
 
 ## [Unreleased]
 
+### Security
+
+- **An escaped spelling of a path slipped past prefix checks.** `/%61dmin`
+  ran the `/admin` handler while middleware testing `path()` saw another
+  string. A needlessly escaped unreserved character is now a path alias, like
+  `//admin`, and `PathPolicy` decides it.
+
+  An added trailing slash is an alias as well (`/admin/` for `/admin`), except
+  on wildcard routes and routes registered with the slash.
+
+  **Breaking:** under the default `Strict`, a client that escapes `-._~` or a
+  letter or digit (in a path parameter too), or appends a slash, now gets `404`.
+  `.path_policy(PathPolicy::Collapse)` serves them as before while clients are
+  fixed.
+
+- **`PathPolicy::Redirect` could send a visitor to another site.**
+  `/\evil.com//x` was redirected to a `Location` browsers read as a host. A
+  backslash is now escaped.
+
+- **A login written by hand never reached `login_deadline`.** Its clock now
+  starts when the session is first seen.
+
+- **A route's `max_body_bytes` did not apply to `Call::body_stream`.**
+
+- **A wildcard capture could contain `..`.** Joining it to a directory left
+  that directory. A tail with a `.` or `..` segment no longer matches.
+
+- **A trailing dot in `Host` slipped past a negated `guard::host`.**
+  `Call::host` now drops it.
+
+- **A mistyped `CHURUST_*` value was ignored.** `Config::apply_env` now panics.
+
+  **Breaking:** an unparsable value stops startup; an empty one still means
+  unset.
+
 ### Fixed
+
+- **`TestClient` ignored `max_body_bytes` and `request_timeout_ms`**, so tests
+  passed for requests a server refuses.
+
+  **Breaking** for tests: one that sends more than `max_body_bytes`, or runs
+  longer than `request_timeout_ms`, now gets `413` or `408`. It also needs a
+  Tokio runtime with timers enabled while that timeout is set.
+
+- A SIGTERM arriving just after `run_sharded` started on Linux could kill the
+  process instead of draining it.
 
 - **The client turned a redirected `DELETE` or `PUT` into a `GET`.** A 301 or
   302 rewrote every method but `HEAD`, so the caller saw a successful response

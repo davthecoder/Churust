@@ -7,7 +7,8 @@ Churust::from_config() // defaults < churust.toml < env < later DSL
 ```
 
 Environment variables use the `CHURUST_` prefix with nested keys separated by
-`_`. Example: `CHURUST_SERVER_PORT=9090`.
+`_`. Example: `CHURUST_SERVER_PORT=9090`. A value that does not parse stops startup;
+an empty one counts as unset.
 
 ## `[server]`
 

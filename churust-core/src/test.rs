@@ -1,6 +1,7 @@
 //! In-process test harness. Drives `App::process` directly — no socket bind.
 
 use crate::app::App;
+use crate::response::Response;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 
@@ -163,11 +164,31 @@ impl<'c> TestRequest<'c> {
     /// Panics if the configured URI fails to parse.
     pub async fn send(self) -> TestResponse {
         let uri = self.uri.parse::<Uri>().expect("valid URI");
-        let res = self
-            .client
-            .app
-            .process(self.method, uri, self.headers, self.body)
-            .await;
+        let app = &self.client.app;
+        let max_body = app.config().max_body_bytes;
+        let timeout_ms = app.config().request_timeout_ms;
+        // The server's own refusals never reach the pipeline, so it dresses
+        // them in the security headers itself, and so does this.
+        let refusal = |status: StatusCode, text: &'static str| {
+            let mut res = Response::text(text).with_status(status);
+            if let Some((set, over_tls)) = app.security_snapshot() {
+                set.apply_to(&mut res.headers, over_tls);
+            }
+            res
+        };
+        let res = if self.body.len() > max_body {
+            refusal(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large")
+        } else {
+            let process = app.process(self.method, uri, self.headers, self.body);
+            if timeout_ms == 0 {
+                process.await
+            } else {
+                let limit = std::time::Duration::from_millis(timeout_ms);
+                tokio::time::timeout(limit, process)
+                    .await
+                    .unwrap_or_else(|_| refusal(StatusCode::REQUEST_TIMEOUT, "Request Timeout"))
+            }
+        };
         let status = res.status;
         let headers = res.headers;
         let body = res.body.into_bytes().await.unwrap_or_default();

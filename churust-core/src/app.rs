@@ -1235,6 +1235,37 @@ fn exit_on_next_sigterm() {
     });
 }
 
+/// The answer to a request spelled as an alias of `canonical`, or `None` when
+/// the policy is to serve it.
+fn alias_response(
+    policy: crate::path::PathPolicy,
+    canonical: String,
+    uri: &Uri,
+) -> Option<Response> {
+    match policy {
+        crate::path::PathPolicy::Strict => {
+            Some(Response::text("Not Found").with_status(StatusCode::NOT_FOUND))
+        }
+        crate::path::PathPolicy::Redirect => {
+            // Carry the query across: dropping it would change the request
+            // while claiming to be the same one.
+            let target = match uri.query() {
+                Some(q) if !q.is_empty() => format!("{canonical}?{q}"),
+                _ => canonical,
+            };
+            // Browsers read `\` as `/`, so `/\host` would leave the site.
+            let target = target.replace('\\', "%5C");
+            // 308 rather than 301: a 301 lets a client retry a POST as a GET,
+            // which silently discards the body.
+            Some(Response::new(StatusCode::PERMANENT_REDIRECT).with_header(
+                http::header::LOCATION,
+                HeaderValue::from_str(&target).unwrap_or(HeaderValue::from_static("/")),
+            ))
+        }
+        crate::path::PathPolicy::Collapse => None,
+    }
+}
+
 /// Whether a lookup actually found a handler.
 fn is_match(m: &crate::router::BorrowedMatch<'_>) -> bool {
     matches!(
@@ -1303,28 +1334,17 @@ impl AppInner {
                 // serves the alias and does not rewrite the URI — which is what
                 // `PathPolicy::Collapse` documents itself as, and why it is a
                 // migration step rather than a supported posture.
-                if let Some(canonical) = crate::path::canonical_path(path) {
-                    match inner.config.path_policy {
-                        crate::path::PathPolicy::Strict => {
-                            return Response::text("Not Found").with_status(StatusCode::NOT_FOUND);
-                        }
-                        crate::path::PathPolicy::Redirect => {
-                            // Carry the query across: dropping it would change
-                            // the request while claiming to be the same one.
-                            let target = match call.uri().query() {
-                                Some(q) if !q.is_empty() => format!("{canonical}?{q}"),
-                                _ => canonical,
-                            };
-                            // 308 rather than 301: a 301 lets a client retry a
-                            // POST as a GET, which silently discards the body.
-                            return Response::new(StatusCode::PERMANENT_REDIRECT).with_header(
-                                http::header::LOCATION,
-                                HeaderValue::from_str(&target)
-                                    .unwrap_or(HeaderValue::from_static("/")),
-                            );
-                        }
-                        // Fall through and let the router collapse them.
-                        crate::path::PathPolicy::Collapse => {}
+                let canonical = crate::path::canonical_path(path);
+                let unescaped = inner.router.respell_literals(
+                    &method,
+                    canonical.as_deref().unwrap_or(path),
+                    &call,
+                );
+                if let Some(canonical) = unescaped.or(canonical) {
+                    if let Some(refusal) =
+                        alias_response(inner.config.path_policy, canonical, call.uri())
+                    {
+                        return refusal;
                     }
                 }
 
@@ -1371,10 +1391,26 @@ impl AppInner {
                     }
                 }
 
-                let (handler, owned_handler, params, rest) = match lookup {
-                    BorrowedMatch::Found { handler, params } => {
-                        (Some(handler), None, Some(params), None)
+                // A trailing slash the route did not ask for is an alias too. A
+                // wildcard match is not `Found`: there the slash names a
+                // directory.
+                if let BorrowedMatch::Found { slash: false, .. } = &lookup {
+                    if let Some(trimmed) = path.strip_suffix('/').filter(|p| !p.is_empty()) {
+                        let refusal = alias_response(
+                            inner.config.path_policy,
+                            trimmed.to_string(),
+                            call.uri(),
+                        );
+                        if let Some(refusal) = refusal {
+                            return refusal;
+                        }
                     }
+                }
+
+                let (handler, owned_handler, params, rest) = match lookup {
+                    BorrowedMatch::Found {
+                        handler, params, ..
+                    } => (Some(handler), None, Some(params), None),
                     BorrowedMatch::OwnedFound { handler, params } => {
                         (None, Some(handler), Some(params), None)
                     }

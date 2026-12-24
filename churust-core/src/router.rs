@@ -120,6 +120,8 @@ pub(crate) enum BorrowedMatch<'a> {
     Found {
         handler: &'a BoxHandler,
         params: crate::call::Params,
+        /// Whether the route itself was registered with a trailing slash.
+        slash: bool,
     },
     /// A wildcard match, which comes back from [`Router::route`] owned.
     OwnedFound {
@@ -144,6 +146,10 @@ struct Node {
 struct Candidate {
     guards: Vec<crate::guard::BoxGuard>,
     handler: BoxHandler,
+    /// The pattern was registered with a trailing slash.
+    slash: bool,
+    /// The pattern as registered.
+    pattern: std::sync::Arc<str>,
 }
 
 #[derive(Default, Clone)]
@@ -152,10 +158,14 @@ struct BoxHandlers(HashMap<Method, Vec<Candidate>>);
 impl BoxHandlers {
     /// The first candidate whose guards all pass.
     fn pick(&self, method: &Method, call: &crate::call::Call) -> Option<&BoxHandler> {
+        self.candidate(method, call).map(|c| &c.handler)
+    }
+
+    fn candidate(&self, method: &Method, call: &crate::call::Call) -> Option<&Candidate> {
         self.0
             .get(method)?
             .iter()
-            .find_map(|c| c.guards.iter().all(|g| g.check(call)).then_some(&c.handler))
+            .find(|c| c.guards.iter().all(|g| g.check(call)))
     }
 
     /// Methods with at least one registered route, guards ignored. Used for
@@ -188,6 +198,8 @@ impl BoxHandlers {
         entries.push(Candidate {
             guards: Vec::new(),
             handler,
+            slash: pattern.ends_with('/'),
+            pattern: pattern.into(),
         });
     }
 }
@@ -447,10 +459,16 @@ impl Router {
         let mut params = crate::call::Params::new();
 
         let found = Self::walk_matching(&self.root, &decoded, 0, &mut params, &mut |node, _| {
-            node.handlers.pick(method, call)
+            node.handlers
+                .candidate(method, call)
+                .map(|c| (&c.handler, c.slash))
         });
-        if let Some(handler) = found {
-            return BorrowedMatch::Found { handler, params };
+        if let Some((handler, slash)) = found {
+            return BorrowedMatch::Found {
+                handler,
+                params,
+                slash,
+            };
         }
 
         // Nothing served it, so this is one of the slow paths — a 404, a 405 or
@@ -470,6 +488,94 @@ impl Router {
             }
             other => BorrowedMatch::Other(other),
         }
+    }
+
+    /// `path` with every literal segment of the route that serves it respelled
+    /// the one accepted way, or `None` if they all already are.
+    ///
+    /// `/%40me` for `/@me` and `/caf%c3%a9` for `/caf%C3%A9` name the same
+    /// route while a check on `path()` sees another string. What a parameter or
+    /// wildcard captures may be escaped as the client likes, so this has to
+    /// start from the route actually chosen: guards, methods and backtracking
+    /// all decide whether a segment is literal.
+    pub(crate) fn respell_literals(
+        &self,
+        method: &Method,
+        path: &str,
+        call: &crate::call::Call,
+    ) -> Option<String> {
+        // Nothing to respell unless some byte is escaped, or ought to be.
+        if path.bytes().all(|b| b == b'/' || is_literal(b)) {
+            return None;
+        }
+        let decoded = decode_segments(path)?;
+        let chosen = |method: &Method| {
+            let mut params = crate::call::Params::new();
+            Self::walk_matching(&self.root, &decoded, 0, &mut params, &mut |node, _| {
+                node.handlers.candidate(method, call)
+            })
+            .or_else(|| Self::wildcard_candidate(&self.root, &decoded, method, call))
+        };
+        let route = chosen(method).or_else(|| {
+            // `HEAD` is served by the `GET` route when it has none of its own.
+            (method == Method::HEAD)
+                .then(|| chosen(&Method::GET))
+                .flatten()
+        })?;
+
+        let mut pattern = split_segments(&route.pattern).into_iter();
+        let mut literal = true;
+        let mut changed = false;
+        let segments: Vec<std::borrow::Cow<'_, str>> = path
+            .split('/')
+            .map(|raw| {
+                if raw.is_empty() || !literal {
+                    return raw.into();
+                }
+                match pattern.next() {
+                    Some(seg) if seg.starts_with('{') && seg.ends_with('}') => {
+                        // A wildcard takes the rest of the path with it.
+                        literal = !seg.ends_with("...}");
+                        raw.into()
+                    }
+                    Some(seg) => {
+                        let spelling = spell(seg);
+                        changed |= spelling != raw;
+                        spelling.into()
+                    }
+                    None => raw.into(),
+                }
+            })
+            .collect();
+        changed.then(|| segments.join("/"))
+    }
+
+    /// The wildcard route [`walk_wildcard`](Self::walk_wildcard) would serve:
+    /// the deepest one with a handler for this request.
+    fn wildcard_candidate<'a>(
+        node: &'a Node,
+        segs: &[std::borrow::Cow<'_, str>],
+        method: &Method,
+        call: &crate::call::Call,
+    ) -> Option<&'a Candidate> {
+        if let Some((seg, rest)) = segs.split_first() {
+            let deeper = node
+                .statics
+                .get(seg.as_ref())
+                .and_then(|child| Self::wildcard_candidate(child, rest, method, call))
+                .or_else(|| {
+                    let (_, child) = node.param.as_ref()?;
+                    Self::wildcard_candidate(child, rest, method, call)
+                });
+            if deeper.is_some() {
+                return deeper;
+            }
+        }
+        let (_, handlers) = node.wildcard.as_ref()?;
+        if segs.iter().any(|s| unfit_for_tail(s)) {
+            return None;
+        }
+        handlers.candidate(method, call)
     }
 
     /// Attach a guard to the most recently registered route at
@@ -636,10 +742,7 @@ impl Router {
             // segments contain a separator is not a request this wildcard will
             // ever serve, so advertising its methods would promise a `200` that
             // routing has already decided against.
-            if segs[i..]
-                .iter()
-                .any(|s| s.contains('/') || s.contains('\\'))
-            {
+            if segs[i..].iter().any(|s| unfit_for_tail(s)) {
                 return;
             }
             for m in handlers.methods() {
@@ -818,10 +921,7 @@ impl Router {
             // `400` would overrule that sibling and report a malformed request
             // where there is none. The wildcard simply stops matching, so the
             // request lands on whatever else does, or on `404`.
-            if segs[i..]
-                .iter()
-                .any(|s| s.contains('/') || s.contains('\\'))
-            {
+            if segs[i..].iter().any(|s| unfit_for_tail(s)) {
                 return Some(Match::BadPath);
             }
             let rest = segs[i..].join("/");
@@ -900,6 +1000,31 @@ impl crate::handler::Handler for ScopedHandler {
         let next = crate::pipeline::Next::with_endpoint(self.chain.clone(), self.endpoint.clone());
         Box::pin(next.run(call))
     }
+}
+
+/// Whether a decoded segment would change the meaning of a wildcard tail: a
+/// separator forges a segment, and `..` in `root.join(tail)` leaves the root.
+fn unfit_for_tail(segment: &str) -> bool {
+    segment.contains('/') || segment.contains('\\') || segment == "." || segment == ".."
+}
+
+/// Whether RFC 3986 lets `b` appear in a path segment without being escaped.
+fn is_literal(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b)
+}
+
+/// The one accepted spelling of a literal segment: what may appear as is does,
+/// everything else is escaped in upper-case hex, as browsers send it.
+fn spell(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if is_literal(b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn split_segments(path: &str) -> Vec<&str> {

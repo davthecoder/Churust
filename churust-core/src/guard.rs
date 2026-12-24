@@ -63,7 +63,9 @@ impl Guard for HostGuard {
         // h2 — which ALPN prefers — and traffic fell through to whatever
         // unguarded sibling was registered as the fallback. The port is not
         // part of the identity the caller asked about, and `host` strips it.
-        call.host().is_some_and(|h| h.eq_ignore_ascii_case(&self.0))
+        // `Call::host` drops a trailing dot, so the configured name must too.
+        let name = self.0.strip_suffix('.').unwrap_or(&self.0);
+        call.host().is_some_and(|h| h.eq_ignore_ascii_case(name))
     }
 }
 

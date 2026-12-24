@@ -361,13 +361,20 @@ impl Middleware for IdentityMiddleware {
 
                 if expired_absolute || expired_idle {
                     Self::expire(&session);
-                } else if let Some(limit) = self.visit_deadline {
-                    // Refresh at most once per tenth of the deadline. See
-                    // `Identities::visit_deadline`.
-                    let granularity = (limit / 10).max(1);
-                    let stale = seen.is_none_or(|at| now.saturating_sub(at) >= granularity);
-                    if stale {
-                        session.set(SEEN_AT_KEY, now.to_string());
+                } else {
+                    // The absolute clock has to start somewhere, or a
+                    // hand-built login never expires.
+                    if self.login_deadline.is_some() && started.is_none() {
+                        session.set(LOGIN_AT_KEY, now.to_string());
+                    }
+                    if let Some(limit) = self.visit_deadline {
+                        // Refresh at most once per tenth of the deadline. See
+                        // `Identities::visit_deadline`.
+                        let granularity = (limit / 10).max(1);
+                        let stale = seen.is_none_or(|at| now.saturating_sub(at) >= granularity);
+                        if stale {
+                            session.set(SEEN_AT_KEY, now.to_string());
+                        }
                     }
                 }
             }
@@ -403,6 +410,31 @@ mod tests {
         assert!(id.is_authenticated());
         assert!(id.logged_in_at().is_some());
         assert!(id.last_seen_at().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_hand_built_identity_still_gets_an_absolute_deadline() {
+        use crate::{Call, Churust, Sessions, TestClient};
+        let app = Churust::server()
+            .install(Sessions::cookie("test-secret"))
+            .install(Identities::new().login_deadline(60))
+            .routing(|r| {
+                r.get("/adopt", |c: Call| async move {
+                    c.get::<Session>().unwrap().set(UID_KEY, "user-1");
+                    "ok"
+                });
+                r.get("/since", |id: Identity| async move {
+                    format!("{}", id.logged_in_at().is_some())
+                });
+            })
+            .build();
+        let client = TestClient::new(app);
+        let adopted = client.get("/adopt").send().await;
+        let cookie = adopted.header("set-cookie").unwrap();
+        let cookie = cookie.split(';').next().unwrap();
+
+        let res = client.get("/since").header("cookie", cookie).send().await;
+        assert_eq!(res.text(), "true", "the clock never started");
     }
 
     #[test]

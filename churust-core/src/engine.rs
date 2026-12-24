@@ -1225,6 +1225,18 @@ where
     let (stop, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut handles = Vec::with_capacity(workers * addrs.len());
 
+    // A runtime just to await the caller's shutdown future and fan it out. The
+    // future is polled once before any worker exists, because that is when it
+    // registers its signal handlers: a signal arriving after the first answer
+    // must drain the server rather than kill it.
+    let waiter = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut shutdown = Box::pin(shutdown);
+    let already = waiter.block_on(std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(shutdown.as_mut().poll(cx).is_ready())
+    }));
+
     for addr in &addrs {
         for listener in reuseport_listeners(*addr, backlog, workers)? {
             let app = app.replica();
@@ -1265,11 +1277,9 @@ where
         }
     }
 
-    // A runtime just to await the caller's shutdown future and fan it out.
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(shutdown);
+    if !already {
+        waiter.block_on(shutdown);
+    }
     let _ = stop.send(());
     for h in handles {
         let _ = h.join();

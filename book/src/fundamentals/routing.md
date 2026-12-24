@@ -56,7 +56,8 @@ with a satisfied guard wins; ambiguity is refused rather than guessed.
 ## Path policy
 
 `PathPolicy` decides what happens to non-canonical paths such as `//a` or
-`/a//b`:
+`/a//b`, or one that escapes a character needing no escape (`/%61` for `/a`), or a trailing slash the route was not registered with
+(`/a/`; wildcard routes keep it):
 
 | Policy | Behavior |
 | --- | --- |

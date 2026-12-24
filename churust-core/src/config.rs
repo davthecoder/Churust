@@ -296,8 +296,12 @@ impl Config {
     ///
     /// Recognized keys: `CHURUST_SERVER_HOST`, `CHURUST_SERVER_PORT`,
     /// `CHURUST_SERVER_MAX_BODY_BYTES`, `CHURUST_SERVER_REQUEST_TIMEOUT_MS`.
-    /// Values that fail to parse (e.g. a non-numeric port) are ignored, leaving
-    /// the existing value in place.
+    /// An empty value counts as unset.
+    ///
+    /// # Panics
+    ///
+    /// If a value does not parse (e.g. a non-numeric port). Ignoring it would
+    /// start the server with a setting the operator did not ask for.
     ///
     /// ```
     /// use churust_core::Config;
@@ -309,77 +313,80 @@ impl Config {
     /// assert_eq!(cfg.server.port, 7000);
     /// ```
     pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
-        if let Some(v) = get("CHURUST_SERVER_HOST") {
+        if let Some(v) = get("CHURUST_SERVER_HOST").filter(|v| !v.is_empty()) {
             self.server.host = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_PORT").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_PORT") {
             self.server.port = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_MAX_BODY_BYTES").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_BODY_BYTES") {
             self.server.max_body_bytes = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_HEADER_READ_TIMEOUT_MS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_HEADER_READ_TIMEOUT_MS") {
             self.server.header_read_timeout_ms = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_MAX_HEADERS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_HEADERS") {
             self.server.max_headers = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_MAX_PATH_SEGMENTS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_PATH_SEGMENTS") {
             self.server.max_path_segments = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_WS_MAX_FRAME_BYTES").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_WS_MAX_FRAME_BYTES") {
             self.server.ws_max_frame_bytes = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_KEEP_ALIVE_MS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_KEEP_ALIVE_MS") {
             self.server.keep_alive_ms = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_WRITE_TIMEOUT_MS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_WRITE_TIMEOUT_MS") {
             self.server.write_timeout_ms = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_BACKLOG").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_BACKLOG") {
             self.server.backlog = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_SHUTDOWN_TIMEOUT_MS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_SHUTDOWN_TIMEOUT_MS") {
             self.server.shutdown_timeout_ms = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_WS_MAX_MESSAGE_BYTES").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_WS_MAX_MESSAGE_BYTES") {
             self.server.ws_max_message_bytes = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_REQUEST_TIMEOUT_MS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_REQUEST_TIMEOUT_MS") {
             self.server.request_timeout_ms = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_PATH_POLICY") {
+        if let Some(v) = get("CHURUST_SERVER_PATH_POLICY").filter(|v| !v.is_empty()) {
             match v.to_ascii_lowercase().as_str() {
                 "strict" => self.server.path_policy = crate::path::PathPolicy::Strict,
                 "redirect" => self.server.path_policy = crate::path::PathPolicy::Redirect,
                 "collapse" => self.server.path_policy = crate::path::PathPolicy::Collapse,
-                // An unrecognised value keeps the safer setting rather than
-                // silently loosening it on a typo.
-                _ => {}
+                _ => panic!("CHURUST_SERVER_PATH_POLICY: unknown policy `{v}`"),
             }
         }
-        if let Some(v) = get("CHURUST_SERVER_H2_MAX_HEADER_LIST_SIZE").and_then(|s| s.parse().ok())
-        {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_H2_MAX_HEADER_LIST_SIZE") {
             self.server.h2_max_header_list_size = v;
         }
-        if let Some(v) =
-            get("CHURUST_SERVER_H2_MAX_CONCURRENT_STREAMS").and_then(|s| s.parse().ok())
-        {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_H2_MAX_CONCURRENT_STREAMS") {
             self.server.h2_max_concurrent_streams = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_WS_IDLE_TIMEOUT_MS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_WS_IDLE_TIMEOUT_MS") {
             self.server.ws_idle_timeout_ms = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_MAX_CONNECTIONS").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_CONNECTIONS") {
             self.server.max_connections = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_MAX_TLS_HANDSHAKES").and_then(|s| s.parse().ok()) {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_TLS_HANDSHAKES") {
             self.server.max_tls_handshakes = v;
         }
-        if let Some(v) = get("CHURUST_SERVER_TLS_HANDSHAKE_TIMEOUT_MS").and_then(|s| s.parse().ok())
-        {
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_TLS_HANDSHAKE_TIMEOUT_MS") {
             self.server.tls_handshake_timeout_ms = v;
         }
+    }
+}
+
+/// The value of `key`, parsed. See [`Config::apply_env`] for the rules.
+fn parsed<T: std::str::FromStr>(get: &impl Fn(&str) -> Option<String>, key: &str) -> Option<T> {
+    let value = get(key).filter(|v| !v.is_empty())?;
+    match value.parse() {
+        Ok(parsed) => Some(parsed),
+        Err(_) => panic!("{key}: cannot parse `{value}`"),
     }
 }
 
