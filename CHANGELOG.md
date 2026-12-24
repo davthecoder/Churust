@@ -15,6 +15,11 @@ whole set.
 
 ### Fixed
 
+- **`run_sharded` on Linux served a fraction of `max_connections`.** Workers
+  shared one budget of `max_connections / workers`, so the default 25000 on
+  eight cores stopped at 3125, and with several addresses and a small cap some
+  listeners never accepted. They now share the configured number.
+
 - **`run_sharded` on Linux ignored a certificate it could not load.** Every
   worker gave up silently, leaving a process that was running, served nothing,
   and returned `Ok` at shutdown. It now fails at startup, as the other engines

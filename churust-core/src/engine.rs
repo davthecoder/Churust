@@ -531,21 +531,6 @@ struct AcceptLimits {
 }
 
 impl AcceptLimits {
-    /// Like [`AcceptLimits::from`], but with the connection budget replaced.
-    ///
-    /// The sharded engine's `SO_REUSEPORT` path needs a *per-worker* budget:
-    /// every worker acquires a permit before it accepts, so several workers
-    /// drawing on one shared budget deadlock the moment the budget is smaller
-    /// than the number of workers — one worker holds the only permit while the
-    /// kernel hands the connection to another that is still waiting for one.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn with_connections(cfg: &crate::app::ServerConfig, connections: usize) -> Self {
-        let mut limits = Self::from(cfg);
-        limits.connections = (connections > 0)
-            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(connections)));
-        limits
-    }
-
     fn from(cfg: &crate::app::ServerConfig) -> Self {
         // `0` means unlimited for every one of these, so a caller who does not
         // want a bound is not forced to invent a large number.
@@ -1074,28 +1059,21 @@ where
     // Linux distributes accepted connections across SO_REUSEPORT listeners in
     // the kernel; nothing else here does. See `reuseport_listeners`.
     //
-    // Except when the connection cap is too small to divide. Each worker
-    // acquires a permit before accepting, so a budget shared across listeners
-    // starves: one worker holds the permit, the kernel delivers the connection
-    // to another, and nobody serves it. Splitting the budget per worker fixes
-    // that and keeps the total bounded — but only while there is at least one
-    // permit each to split. Below that the central acceptor is the only shape
-    // that honours the number the operator configured, and honouring a
-    // denial-of-service bound outranks the throughput of a configuration
-    // nobody runs in production.
+    // Every listener takes a permit before it accepts, so each idle one holds
+    // one. With at least a permit apiece they can share the single budget: the
+    // rest of it goes to whichever listener the kernel is busy sending to, and
+    // the total is exactly what was configured. With fewer, some listener would
+    // never accept, so the central acceptor is the only shape that honours the
+    // number.
     #[cfg(target_os = "linux")]
     {
         let cap = app.config().max_connections;
-        if cap == 0 || cap >= workers {
-            let per_worker = if cap == 0 { 0 } else { cap / workers };
-            let limits =
-                std::sync::Arc::new(AcceptLimits::with_connections(app.config(), per_worker));
+        if cap == 0 || cap >= workers * addrs.len() {
             serve_sharded_reuseport(app, addrs, workers, backlog, limits, shutdown)
         } else {
             serve_sharded_central(app, addrs, workers, backlog, limits, shutdown)
         }
     }
-    #[cfg(not(target_os = "linux"))]
     #[cfg(not(target_os = "linux"))]
     {
         serve_sharded_central(app, addrs, workers, backlog, limits, shutdown)
