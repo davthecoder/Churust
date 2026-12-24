@@ -66,6 +66,27 @@ const DEFAULT_PREFIX: &str = "churust:session:";
 /// [`SESSION_ID_KEY`] but not this, which is how `store` tells a loaded session
 /// from a new one that merely arrived with a stale cookie. Never written out.
 const LOADED_KEY: &str = "__churust_redis_loaded";
+/// How long a rotated identifier points at its successor, in seconds. Long
+/// enough for a request already in flight, short so that an identifier planted
+/// by an attacker is useless to them soon after the victim signs in.
+const FORWARD_TTL: u64 = 60;
+
+/// Delete `KEYS[1]` and, if it was there, leave `KEYS[2]` naming `ARGV[1]`.
+const RETIRE: &str = "if redis.call('DEL', KEYS[1]) == 0 then return 0 end
+redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
+return 1";
+
+/// Delete `KEYS[1]`, or whatever it was rotated into, following `KEYS[2]`.
+/// `ARGV[1]` and `ARGV[2]` prefix a session key and a forwarding key.
+const REVOKE: &str = "if redis.call('DEL', KEYS[1]) == 1 then return 1 end
+local pointer = KEYS[2]
+for _ = 1, 8 do
+  local successor = redis.call('GET', pointer)
+  if not successor then break end
+  if redis.call('DEL', ARGV[1] .. successor) == 1 then return 1 end
+  pointer = ARGV[2] .. successor
+end
+return 0";
 
 /// The key/value operations a session store needs.
 ///
@@ -79,10 +100,15 @@ trait Backend: Send + Sync + 'static {
     /// Write only if the key still exists. `false` means nothing was written.
     async fn replace(&self, key: &str, value: &str, ttl: u64) -> bool;
     async fn touch(&self, key: &str, ttl: u64);
+    /// Atomically delete `key` for a rotation and record its successor.
+    ///
     /// `Some(true)` if this call removed the key, `Some(false)` if it was
     /// already absent, `None` if the command did not get through, which the
     /// store must not mistake for a revocation.
-    async fn del(&self, key: &str) -> Option<bool>;
+    async fn retire(&self, key: &str, forward: &str, successor: &str) -> Option<bool>;
+    /// Atomically delete the session `id`, or the one it was rotated into.
+    /// `None` as for [`Backend::retire`].
+    async fn revoke(&self, prefix: &str, id: &str) -> Option<()>;
 }
 
 /// A [`SessionStore`] that keeps session contents in Redis.
@@ -181,6 +207,12 @@ impl RedisStore {
     }
 }
 
+/// Where a rotated identifier names its successor. An identifier cannot
+/// contain `:`, so this never collides with a session key.
+fn forward_key(prefix: &str, id: &str) -> String {
+    format!("{prefix}moved:{id}")
+}
+
 /// A fresh session identifier: 256 bits of OS entropy, base64url encoded.
 ///
 /// # Panics
@@ -236,7 +268,7 @@ impl SessionStore for RedisStore {
         // is real, not advisory.
         if data.keys().all(|k| k == LOADED_KEY) {
             if let Some(old) = previous.filter(|raw| is_well_formed(raw)) {
-                if self.backend.del(&self.key(old)).await.is_none() {
+                if self.backend.revoke(&self.prefix, old).await.is_none() {
                     return Err(revocation_failed());
                 }
             }
@@ -245,29 +277,6 @@ impl SessionStore for RedisStore {
 
         let carried = data.get(SESSION_ID_KEY).filter(|id| is_well_formed(id));
         let id = carried.cloned().unwrap_or_else(new_id);
-
-        // A rotated session (`Session::rotate`, which `Identity::login` calls)
-        // arrives without its identifier, so a new one was just minted above.
-        // The record it came from is withdrawn here, which is what stops a
-        // planted session id from surviving a privilege change.
-        if let Some(old) = previous.filter(|raw| is_well_formed(raw) && *raw != id) {
-            // Same reasoning as the logout above, and the same consequence if
-            // it is ignored: the planted identifier keeps resolving, so the
-            // fixation defence this delete *is* did not happen. Better to fail
-            // the privilege change than to complete it and leave the attacker
-            // holding a session the victim's browser has already moved on from.
-            let Some(removed) = self.backend.del(&self.key(old)).await else {
-                return Err(revocation_failed());
-            };
-            // A loaded record that is no longer there was logged out (or
-            // expired) while this request ran. Writing its contents under the
-            // new identifier would undo that. `DEL` is atomic, so of two racing
-            // requests only one sees the record. A retried `DEL` whose first
-            // reply was lost also lands here, which fails closed.
-            if !removed && data.get(LOADED_KEY).map(String::as_str) == Some(old) {
-                return Ok(None);
-            }
-        }
 
         // The identifier is the key; storing it in the value as well would be
         // one more thing that can disagree with itself.
@@ -292,6 +301,33 @@ impl SessionStore for RedisStore {
             }
         } else {
             self.backend.set(&key, &encoded, self.ttl).await;
+        }
+
+        // A rotated session (`Session::rotate`, which `Identity::login` calls)
+        // arrives without its identifier, so a new one was just minted above.
+        // The record it came from is withdrawn here, which is what stops a
+        // planted session id from surviving a privilege change.
+        if let Some(old) = previous.filter(|raw| is_well_formed(raw) && *raw != id) {
+            // Same reasoning as the logout above, and the same consequence if
+            // it is ignored: the planted identifier keeps resolving, so the
+            // fixation defence this delete *is* did not happen. Better to fail
+            // the privilege change than to complete it and leave the attacker
+            // holding a session the victim's browser has already moved on from.
+            let forward = forward_key(&self.prefix, old);
+            let retired = self.backend.retire(&self.key(old), &forward, &id).await;
+            let Some(removed) = retired else {
+                return Err(revocation_failed());
+            };
+            // A loaded record that is no longer there was logged out (or
+            // expired) while this request ran. Writing its contents under the
+            // new identifier would undo that. `DEL` is atomic, so of two racing
+            // requests only one sees the record. A retried `DEL` whose first
+            // reply was lost also lands here, which fails closed.
+            if !removed && data.get(LOADED_KEY).map(String::as_str) == Some(old) {
+                // Best effort: nobody has been told this identifier yet.
+                let _ = self.backend.revoke(&self.prefix, &id).await;
+                return Ok(None);
+            }
         }
         Ok(Some(id))
     }
@@ -417,14 +453,35 @@ impl Backend for RedisBackend {
         let _ = self.run::<()>(redis::cmd("EXPIRE").arg(key).arg(ttl)).await;
     }
 
-    async fn del(&self, key: &str) -> Option<bool> {
-        // `run` already retried once and redialled in between, so a `None` here
-        // means the key's fate is genuinely unknown, not merely that the socket
-        // blinked. Redis answers `DEL` with the number of keys removed; zero is
-        // a perfectly good answer, the record had already gone.
-        self.run::<i64>(redis::cmd("DEL").arg(key))
-            .await
-            .map(|removed| removed > 0)
+    // `run` already retried once and redialled in between, so a `None` from
+    // either of these means the key's fate is genuinely unknown, not merely that
+    // the socket blinked.
+    async fn retire(&self, key: &str, forward: &str, successor: &str) -> Option<bool> {
+        self.run::<i64>(
+            redis::cmd("EVAL")
+                .arg(RETIRE)
+                .arg(2)
+                .arg(key)
+                .arg(forward)
+                .arg(successor)
+                .arg(FORWARD_TTL),
+        )
+        .await
+        .map(|removed| removed > 0)
+    }
+
+    async fn revoke(&self, prefix: &str, id: &str) -> Option<()> {
+        self.run::<i64>(
+            redis::cmd("EVAL")
+                .arg(REVOKE)
+                .arg(2)
+                .arg(format!("{prefix}{id}"))
+                .arg(forward_key(prefix, id))
+                .arg(prefix)
+                .arg(forward_key(prefix, "")),
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -448,13 +505,20 @@ mod tests {
             (*expires > Instant::now()).then(|| value.clone())
         }
 
+        fn remove(&self, key: &str) -> bool {
+            let existed = self.live(key).is_some();
+            self.entries.lock().unwrap().remove(key);
+            existed
+        }
+
+        /// Live sessions; forwarding records are not sessions.
         fn len(&self) -> usize {
             let now = Instant::now();
             self.entries
                 .lock()
                 .unwrap()
-                .values()
-                .filter(|(_, expires)| *expires > now)
+                .iter()
+                .filter(|(key, (_, expires))| !key.contains(":moved:") && *expires > now)
                 .count()
         }
     }
@@ -486,10 +550,23 @@ mod tests {
             }
         }
 
-        async fn del(&self, key: &str) -> Option<bool> {
-            let existed = self.live(key).is_some();
-            self.entries.lock().unwrap().remove(key);
+        async fn retire(&self, key: &str, forward: &str, successor: &str) -> Option<bool> {
+            let existed = self.remove(key);
+            if existed {
+                self.set(forward, successor, FORWARD_TTL).await;
+            }
             Some(existed)
+        }
+
+        async fn revoke(&self, prefix: &str, id: &str) -> Option<()> {
+            let mut id = id.to_string();
+            while !self.remove(&format!("{prefix}{id}")) {
+                let Some(successor) = self.live(&forward_key(prefix, &id)) else {
+                    break;
+                };
+                id = successor;
+            }
+            Some(())
         }
     }
 
@@ -530,7 +607,11 @@ mod tests {
             self.0.touch(key, ttl).await
         }
 
-        async fn del(&self, _key: &str) -> Option<bool> {
+        async fn retire(&self, _key: &str, _forward: &str, _successor: &str) -> Option<bool> {
+            None
+        }
+
+        async fn revoke(&self, _prefix: &str, _id: &str) -> Option<()> {
             None
         }
     }
@@ -673,6 +754,30 @@ mod tests {
             "the withdrawn data must not come back under a new id"
         );
         assert_eq!(backend.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_logout_that_loses_the_race_with_a_rotation_still_ends_the_session() {
+        let (store, _) = store();
+        let first = store
+            .store(&data(&[("user", "ana")]), None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Two rotations land before a logout that was sent with the first cookie.
+        let mut id = first.clone();
+        for _ in 0..2 {
+            let mut rotated = store.load(&id).await.unwrap();
+            rotated.remove(SESSION_ID_KEY);
+            id = store.store(&rotated, Some(&id)).await.unwrap().unwrap();
+        }
+        store.store(&BTreeMap::new(), Some(&first)).await.unwrap();
+
+        assert!(
+            store.load(&id).await.is_none(),
+            "the visitor was told they are logged out"
+        );
     }
 
     #[tokio::test]

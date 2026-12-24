@@ -200,6 +200,7 @@ where
 {
     let conn_cfg = ConnSettings::from(app.config());
     let nodelay = app.config().tcp_nodelay;
+    let stall_bound = conn_cfg.write_timeout_ms > 0;
     let shutdown_timeout_ms = app.config().shutdown_timeout_ms;
     let drain = Drain::new();
     let mut backoff = AcceptBackoff::default();
@@ -220,14 +221,18 @@ where
         // the `select!` means a saturated server never reaches the shutdown arm
         // — SIGTERM would hang until the orchestrator escalates to SIGKILL,
         // which is a worse failure than the unbounded drain this budget was
-        // added alongside. Both are cancel-safe: a cancelled slot returns its
-        // permit, and a cancelled `accept` has not taken a connection.
+        // added alongside. Cancelling is safe: a pending slot takes no permit,
+        // and a connection accepted but not yet slotted is simply closed.
         let acquire = async {
-            // Take the slot before accepting, so excess load waits in the
-            // kernel backlog — the client's problem — rather than as memory and
-            // descriptors in this process.
-            let slot = limits.connection_slot().await;
-            (slot, listener.accept().await)
+            // Accept before taking the slot: an idle listener holding one would
+            // starve a busy listener that shares the budget. Excess load still
+            // waits in the kernel backlog, bar one connection per listener.
+            let accepted = listener.accept().await;
+            let slot = match accepted {
+                Ok(_) => limits.connection_slot().await,
+                Err(_) => None,
+            };
+            (slot, accepted)
         };
 
         tokio::select! {
@@ -257,6 +262,9 @@ where
                             if let Err(e) = stream.set_nodelay(true) {
                             tracing::debug!(%peer, error = %e, "could not disable Nagle");
                             }
+                        }
+                        if stall_bound {
+                            report_stalls_promptly(&stream);
                         }
                         (stream, peer)
                     }
@@ -555,6 +563,20 @@ impl AcceptLimits {
             None => None,
         }
     }
+}
+
+/// Keep the unsent part of the send buffer small, so the socket turns writable
+/// as soon as the peer reads a little more.
+///
+/// Linux otherwise waits for a large share of an autotuned buffer to drain, and
+/// `write_timeout_ms` would take a slow download for a stalled one.
+fn report_stalls_promptly(stream: &tokio::net::TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(128 * 1024) {
+        tracing::debug!(error = %e, "could not bound unsent data");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
 }
 
 /// Capped exponential backoff for a failing `accept`.
@@ -1350,10 +1372,18 @@ where
             let limits = limits.clone();
             let senders = senders.clone();
             let mut rx = stop.subscribe();
+            let stall_bound = conn_cfg.write_timeout_ms > 0;
             loops.push(tokio::spawn(async move {
-                shard_accept_loop(listener, limits, senders, nodelay, async move {
-                    let _ = rx.recv().await;
-                })
+                shard_accept_loop(
+                    listener,
+                    limits,
+                    senders,
+                    nodelay,
+                    stall_bound,
+                    async move {
+                        let _ = rx.recv().await;
+                    },
+                )
                 .await
             }));
         }
@@ -1422,6 +1452,7 @@ async fn shard_accept_loop<F>(
     limits: std::sync::Arc<AcceptLimits>,
     senders: std::sync::Arc<Vec<tokio::sync::mpsc::UnboundedSender<Handoff>>>,
     nodelay: bool,
+    stall_bound: bool,
     shutdown: F,
 ) where
     F: Future<Output = ()>,
@@ -1431,9 +1462,15 @@ async fn shard_accept_loop<F>(
     tokio::pin!(shutdown);
 
     loop {
+        // Accept first, for the reason `serve_listener` gives: every address
+        // has a loop of its own, and they share one budget.
         let acquire = async {
-            let slot = limits.connection_slot().await;
-            (slot, listener.accept().await)
+            let accepted = listener.accept().await;
+            let slot = match accepted {
+                Ok(_) => limits.connection_slot().await,
+                Err(_) => None,
+            };
+            (slot, accepted)
         };
 
         tokio::select! {
@@ -1447,6 +1484,9 @@ async fn shard_accept_loop<F>(
                             if let Err(e) = stream.set_nodelay(true) {
                             tracing::debug!(%peer, error = %e, "could not disable Nagle");
                             }
+                        }
+                        if stall_bound {
+                            report_stalls_promptly(&stream);
                         }
                         (stream, peer)
                     }

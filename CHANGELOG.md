@@ -35,6 +35,7 @@ whole set.
   in-flight requests, or waited for SIGKILL when the server was PID 1.
   `start_with_shutdown` and `start_on` are unchanged: they stop on the future
   they are given.
+- A second SIGTERM during a drain now ends the process with status 143.
 
 ### Security
 
@@ -71,6 +72,10 @@ whole set.
   its record is still there (`SET ... XX`); otherwise nothing is written and no
   cookie is reissued. The same holds for `Session::rotate`: if the record being
   rotated is already gone, its contents are not copied to a new identifier.
+- A logout sent just before a Redis session was rotated now ends the rotated
+  session too. For 60 s the old identifier forwards to the new one.
+- `run_sharded` and servers with several addresses no longer hold a connection
+  slot while idle, which could leave a busy listener waiting with slots free.
 
 - **`run_sharded` served TLS ports in plaintext.** The sharded engine added in
   this cycle is a second accept path, and it was written without the TLS branch

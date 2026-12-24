@@ -174,29 +174,25 @@ fn an_in_flight_request_finishes_across_shutdown() {
 
 #[test]
 fn the_cap_is_for_the_process_not_for_each_worker() {
-    let mut server = start_with(4, |b| b.max_connections(32).keep_alive_ms(30_000));
+    let mut server = start_with(8, |b| b.max_connections(8).keep_alive_ms(30_000));
 
-    // Held open, so each keeps its slot. Half the cap must be served however
-    // the kernel spreads them over the workers.
+    // As many listeners as slots, and every connection held open. The kernel
+    // will send several to one listener while others get none, and each of them
+    // still has to be served: a free slot is a free slot.
     let mut held = Vec::new();
-    for i in 0..16 {
+    for i in 0..8 {
         let mut sock = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
         let res = request(&mut sock, "/", Duration::from_secs(3));
-        assert!(res.contains("200"), "connection {i} of 32 was not served");
+        assert!(res.contains("200"), "connection {i} of 8 was not served");
         held.push(sock);
     }
 
     // And the cap is still a cap.
-    for _ in 16..40 {
-        let mut sock = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
-        if request(&mut sock, "/", Duration::from_millis(100)).contains("200") {
-            held.push(sock);
-        }
-    }
+    let mut ninth = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+    let blocked = request(&mut ninth, "/", Duration::from_millis(500));
     assert!(
-        held.len() <= 32,
-        "{} connections served past 32",
-        held.len()
+        blocked.is_empty(),
+        "a ninth connection was served: {blocked:?}"
     );
 
     drop(held);

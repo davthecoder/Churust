@@ -91,6 +91,8 @@ pub struct ServerConfig {
     /// Covers a client that requests a response and stops reading it, which
     /// [`request_timeout_ms`](Self::request_timeout_ms) cannot: that ends when
     /// the handler returns. It is not a limit on how long a download takes.
+    /// Off Linux the kernel reports progress more coarsely, so a very slow
+    /// reader needs a longer value there.
     /// Applies to HTTP/1 and HTTP/2 sockets, not to HTTP/3, and not to an
     /// HTTP/2 stream whose peer keeps reading but withholds flow-control window.
     pub write_timeout_ms: u64,
@@ -1200,12 +1202,37 @@ async fn shutdown_signal() {
                     _ = tokio::signal::ctrl_c() => {}
                     _ = terminate.recv() => {}
                 }
+                exit_on_next_sigterm();
                 return;
             }
             Err(e) => tracing::warn!(error = %e, "SIGTERM will not drain the server"),
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Tokio's handler outlives the drain's trigger, so without this a second
+/// SIGTERM would be swallowed and a stuck drain could only be SIGKILLed.
+///
+/// On its own thread because the runtime that saw the first signal may be
+/// dropped, or blocked joining workers, for the whole drain.
+#[cfg(unix)]
+fn exit_on_next_sigterm() {
+    use tokio::signal::unix::{signal, SignalKind};
+    std::thread::spawn(|| {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                terminate.recv().await;
+                std::process::exit(128 + 15);
+            }
+        });
+    });
 }
 
 /// Whether a lookup actually found a handler.
