@@ -33,6 +33,16 @@ whole set.
 
 ### Security
 
+- **A broken config file was replaced by the defaults.** A typo in
+  `churust.toml` dropped every setting, `[tls]` included, with only a warning
+  that is lost before logging is set up. `Config::load`, and so
+  `Churust::from_config`, now panics when the file exists but cannot be read or
+  parsed. A missing file still means defaults.
+
+  **Breaking:** unknown tables and keys are now errors, so a misspelt `[tsl]`
+  cannot be skipped. An application that kept its own settings in
+  `churust.toml` must move them to another file.
+
 - **A client that stopped reading held its connection for ever.** Nothing
   bounded writing a response, so `max_connections` such clients stopped the
   server accepting anything. A write that makes no progress for

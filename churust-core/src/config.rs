@@ -26,6 +26,7 @@ use serde::Deserialize;
 /// assert!(cfg.tls.is_none());
 /// ```
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(default)]
 pub struct Config {
     /// Server-level settings (`[server]` table).
@@ -39,6 +40,7 @@ pub struct Config {
 /// Every field has a default (see [`ServerSection::default`]), so a partial
 /// `[server]` table is valid.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(default)]
 pub struct ServerSection {
     /// Bind address host (default `"127.0.0.1"`).
@@ -209,6 +211,7 @@ pub struct ServerSection {
 /// Only meaningful when the `tls` feature is enabled; otherwise the paths are
 /// ignored. Set it on a builder with [`AppBuilder::tls`](crate::AppBuilder::tls).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsSection {
     /// Path to the PEM-encoded certificate chain file.
     pub cert: String,
@@ -245,11 +248,18 @@ impl Default for ServerSection {
 
 impl Config {
     /// Load configuration by layering, in increasing precedence: built-in
-    /// defaults, then the TOML file at `path` (if it exists and parses), then
-    /// `CHURUST_*` environment variables.
+    /// defaults, then the TOML file at `path` (if it exists), then `CHURUST_*`
+    /// environment variables.
     ///
-    /// A missing or unparseable file is treated as "use defaults" rather than an
-    /// error, so calling this without a config file present is safe.
+    /// A missing file means "use defaults", so calling this without a config
+    /// file present is safe.
+    ///
+    /// # Panics
+    ///
+    /// If the file exists but cannot be read or parsed, including when it has a
+    /// table or key this crate does not know. Falling back to the
+    /// defaults would discard the operator's limits and TLS paths, and bring the
+    /// server up serving plaintext.
     ///
     /// ```no_run
     /// use churust_core::Config;
@@ -259,17 +269,10 @@ impl Config {
     /// ```
     pub fn load(path: &str) -> Self {
         let mut cfg = match std::fs::read_to_string(path) {
-            // A malformed file still falls back to defaults — but says so.
-            // Silently substituting defaults discards the operator's host,
-            // port, limits and TLS paths over a single typo, and a server that
-            // came up on 127.0.0.1:8080 with no TLS because of an unreported
-            // parse error is the hardest kind of misconfiguration to find.
-            Ok(text) => toml::from_str::<Config>(&text).unwrap_or_else(|e| {
-                tracing::warn!(path, error = %e, "config file could not be parsed; using defaults");
-                Config::default()
-            }),
-            // A missing file is the documented, ordinary case: defaults apply.
-            Err(_) => Config::default(),
+            Ok(text) => toml::from_str::<Config>(&text)
+                .unwrap_or_else(|e| panic!("config file {path} could not be parsed: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
+            Err(e) => panic!("config file {path} could not be read: {e}"),
         };
         cfg.apply_env(|k| std::env::var(k).ok());
         cfg
@@ -405,6 +408,40 @@ mod tests {
         assert_eq!(c.server.port, 9090);
         // unspecified fields fall back to defaults
         assert_eq!(c.server.max_body_bytes, 1 << 20);
+    }
+
+    #[test]
+    fn a_missing_file_means_defaults() {
+        assert!(Config::load("/nonexistent/churust.toml").tls.is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "could not be parsed")]
+    fn a_file_with_a_typo_stops_startup() {
+        // Falling back to defaults here would drop `[tls]` and serve plaintext.
+        let path = std::env::temp_dir().join(format!("churust-typo-{}.toml", std::process::id()));
+        std::fs::write(&path, "[tls]\ncert = \"c.pem\"\nkey = \"k.pem\n").unwrap();
+        Config::load(path.to_str().unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "could not be read")]
+    fn a_file_that_cannot_be_read_stops_startup() {
+        // A directory: present, and unreadable as a file.
+        Config::load(std::env::temp_dir().to_str().unwrap());
+    }
+
+    #[test]
+    fn unknown_keys_are_refused() {
+        // A misspelt name must not be skipped: `[tsl]` would serve plaintext.
+        for text in [
+            "[tsl]\ncert = \"c\"\nkey = \"k\"",
+            "[server]\nprot = 9090",
+            "[tls]\ncert = \"c\"\nkey = \"k\"\nkye = \"k\"",
+        ] {
+            let error = toml::from_str::<Config>(text).expect_err(text);
+            assert!(error.to_string().contains("unknown field"), "{error}");
+        }
     }
 
     #[test]

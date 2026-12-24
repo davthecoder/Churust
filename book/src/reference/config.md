@@ -61,6 +61,12 @@ Requires the `tls` feature.
 | `cert` | Path to certificate PEM |
 | `key` | Path to private key PEM |
 
+## Strictness
+
+A missing file means defaults. A file that cannot be read or parsed stops
+startup, and so does an unknown table or key: keep your application's own
+settings in another file.
+
 ## Example file
 
 ```toml
