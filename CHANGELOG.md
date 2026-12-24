@@ -38,6 +38,11 @@ whole set.
 
 ### Security
 
+- **Every brotli response was compressed at quality 11.** `Level::Default`
+  mapped to brotli's own default, its maximum, so a few clients asking for `br`
+  on large responses could saturate the server's CPU. It is now quality 4;
+  `Level::Best` still gives 11. Brotli responses are somewhat larger.
+
 - **A broken config file was replaced by the defaults.** A typo in
   `churust.toml` dropped every setting, `[tls]` included, with only a warning
   that is lost before logging is set up. `Config::load`, and so

@@ -26,7 +26,7 @@ with brotli, gzip, and/or deflate:
 | Method | Purpose |
 | --- | --- |
 | `.min_size(bytes)` | Skip small responses |
-| `.level(Level)` | Compression level |
+| `.level(Level)` | `Fastest`, `Default` (brotli quality 4) or `Best` (brotli 11: for payloads compressed once) |
 | `.encodings([...])` | Restrict encodings |
 | `.compressible(f)` | Custom content-type predicate |
 
