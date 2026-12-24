@@ -245,6 +245,19 @@ Full method, every caveat, and the numbers behind the charts:
 [`benchmarks/README.md`](benchmarks/README.md) ·
 [`benchmarks/results/`](benchmarks/results/)
 
+### Cost of the hardening fixes (unreleased)
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-audit-fixes.svg" alt="Change in requests per second after the audit fixes, median and range over seven rounds: keep-alive -3.9% (-11.8 to +8.4), pipelined -3.1% (-7.0 to +0.2), new connection per request -1.4% (-2.0 to +5.7)." width="900" />
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-brotli.svg" alt="Time and output size compressing 1.9 MB of JSON: brotli 4 11 ms and 227 KB, brotli 5 (new default) 20 ms and 168 KB, brotli 11 (old default) 2147 ms and 89 KB, gzip 6 18 ms and 245 KB." width="900" />
+</p>
+
+Conditions and raw numbers:
+[benchmarks/results/2026-12-24-audit-fixes.md](benchmarks/results/2026-12-24-audit-fixes.md).
+
 ## Workspace layout
 
 | Crate | Docs | What it is |
