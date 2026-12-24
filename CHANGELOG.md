@@ -54,7 +54,8 @@ whole set.
   passed for requests a server refuses.
 
   **Breaking** for tests: one that sends more than `max_body_bytes`, or runs
-  longer than `request_timeout_ms`, now gets `413` or `408`.
+  longer than `request_timeout_ms`, now gets `413` or `408`. It also needs a
+  Tokio runtime with timers enabled while that timeout is set.
 
 - A SIGTERM arriving just after `run_sharded` started on Linux could kill the
   process instead of draining it.

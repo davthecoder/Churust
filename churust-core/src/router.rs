@@ -7,7 +7,7 @@
 
 use crate::handler::{boxed, BoxHandler, IntoHandler};
 use http::Method;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Render an `Allow` header value from the methods explicitly registered for a
 /// path, adding the ones the dispatcher answers implicitly.
@@ -148,6 +148,8 @@ struct Candidate {
     handler: BoxHandler,
     /// The pattern was registered with a trailing slash.
     slash: bool,
+    /// The pattern as registered.
+    pattern: std::sync::Arc<str>,
 }
 
 #[derive(Default, Clone)]
@@ -197,6 +199,7 @@ impl BoxHandlers {
             guards: Vec::new(),
             handler,
             slash: pattern.ends_with('/'),
+            pattern: pattern.into(),
         });
     }
 }
@@ -247,9 +250,6 @@ pub struct Router {
     /// was spelled, and anything reading this wants the spelling the
     /// application actually wrote.
     inventory: Vec<(Method, String)>,
-    /// Literal segments with a character, such as `@` or `:`, that a client can
-    /// send either as is or escaped.
-    reserved_statics: HashSet<String>,
 }
 
 impl Router {
@@ -328,9 +328,6 @@ impl Router {
                 );
                 node = entry.1.as_mut();
             } else {
-                if seg.bytes().all(is_literal) && seg.bytes().any(is_reserved) {
-                    self.reserved_statics.insert(seg.to_string());
-                }
                 node = node.statics.entry(seg.to_string()).or_default();
             }
         }
@@ -493,31 +490,92 @@ impl Router {
         }
     }
 
-    /// `path` with every escaped spelling of a literal route segment undone, or
-    /// `None` if it has none.
+    /// `path` with every literal segment of the route that serves it respelled
+    /// the one accepted way, or `None` if they all already are.
     ///
-    /// Only for segments some route names literally: `%40` in a parameter value
-    /// is how clients ordinarily send an `@`, and is left alone.
-    pub(crate) fn unescape_literals(&self, path: &str) -> Option<String> {
-        if self.reserved_statics.is_empty() || !path.contains('%') {
+    /// `/%40me` for `/@me` and `/caf%c3%a9` for `/caf%C3%A9` name the same
+    /// route while a check on `path()` sees another string. What a parameter or
+    /// wildcard captures may be escaped as the client likes, so this has to
+    /// start from the route actually chosen: guards, methods and backtracking
+    /// all decide whether a segment is literal.
+    pub(crate) fn respell_literals(
+        &self,
+        method: &Method,
+        path: &str,
+        call: &crate::call::Call,
+    ) -> Option<String> {
+        // Nothing to respell unless some byte is escaped, or ought to be.
+        if path.bytes().all(|b| b == b'/' || is_literal(b)) {
             return None;
         }
+        let decoded = decode_segments(path)?;
+        let chosen = |method: &Method| {
+            let mut params = crate::call::Params::new();
+            Self::walk_matching(&self.root, &decoded, 0, &mut params, &mut |node, _| {
+                node.handlers.candidate(method, call)
+            })
+            .or_else(|| Self::wildcard_candidate(&self.root, &decoded, method, call))
+        };
+        let route = chosen(method).or_else(|| {
+            // `HEAD` is served by the `GET` route when it has none of its own.
+            (method == Method::HEAD)
+                .then(|| chosen(&Method::GET))
+                .flatten()
+        })?;
+
+        let mut pattern = split_segments(&route.pattern).into_iter();
+        let mut literal = true;
         let mut changed = false;
-        let segments: Vec<&str> = path
+        let segments: Vec<std::borrow::Cow<'_, str>> = path
             .split('/')
             .map(|raw| {
-                match crate::path::decode_path_segment(raw)
-                    .and_then(|decoded| self.reserved_statics.get(decoded.as_ref()))
-                {
-                    Some(literal) if literal != raw => {
-                        changed = true;
-                        literal.as_str()
+                if raw.is_empty() || !literal {
+                    return raw.into();
+                }
+                match pattern.next() {
+                    Some(seg) if seg.starts_with('{') && seg.ends_with('}') => {
+                        // A wildcard takes the rest of the path with it.
+                        literal = !seg.ends_with("...}");
+                        raw.into()
                     }
-                    _ => raw,
+                    Some(seg) => {
+                        let spelling = spell(seg);
+                        changed |= spelling != raw;
+                        spelling.into()
+                    }
+                    None => raw.into(),
                 }
             })
             .collect();
         changed.then(|| segments.join("/"))
+    }
+
+    /// The wildcard route [`walk_wildcard`](Self::walk_wildcard) would serve:
+    /// the deepest one with a handler for this request.
+    fn wildcard_candidate<'a>(
+        node: &'a Node,
+        segs: &[std::borrow::Cow<'_, str>],
+        method: &Method,
+        call: &crate::call::Call,
+    ) -> Option<&'a Candidate> {
+        if let Some((seg, rest)) = segs.split_first() {
+            let deeper = node
+                .statics
+                .get(seg.as_ref())
+                .and_then(|child| Self::wildcard_candidate(child, rest, method, call))
+                .or_else(|| {
+                    let (_, child) = node.param.as_ref()?;
+                    Self::wildcard_candidate(child, rest, method, call)
+                });
+            if deeper.is_some() {
+                return deeper;
+            }
+        }
+        let (_, handlers) = node.wildcard.as_ref()?;
+        if segs.iter().any(|s| unfit_for_tail(s)) {
+            return None;
+        }
+        handlers.candidate(method, call)
     }
 
     /// Attach a guard to the most recently registered route at
@@ -950,14 +1008,23 @@ fn unfit_for_tail(segment: &str) -> bool {
     segment.contains('/') || segment.contains('\\') || segment == "." || segment == ".."
 }
 
-/// The reserved characters RFC 3986 lets a path segment hold unescaped.
-fn is_reserved(b: u8) -> bool {
-    b"!$&'()*+,;=:@".contains(&b)
+/// Whether RFC 3986 lets `b` appear in a path segment without being escaped.
+fn is_literal(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b)
 }
 
-/// Whether `b` can appear in a path segment without being escaped.
-fn is_literal(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-._~".contains(&b) || is_reserved(b)
+/// The one accepted spelling of a literal segment: what may appear as is does,
+/// everything else is escaped in upper-case hex, as browsers send it.
+fn spell(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if is_literal(b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn split_segments(path: &str) -> Vec<&str> {

@@ -313,7 +313,7 @@ impl Config {
     /// assert_eq!(cfg.server.port, 7000);
     /// ```
     pub fn apply_env(&mut self, get: impl Fn(&str) -> Option<String>) {
-        if let Some(v) = get("CHURUST_SERVER_HOST") {
+        if let Some(v) = get("CHURUST_SERVER_HOST").filter(|v| !v.is_empty()) {
             self.server.host = v;
         }
         if let Some(v) = parsed(&get, "CHURUST_SERVER_PORT") {

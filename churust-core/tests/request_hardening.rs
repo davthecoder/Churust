@@ -228,3 +228,87 @@ async fn a_slash_registered_for_one_method_exempts_only_that_one() {
     let res = client.post("/admin/").send().await;
     assert_eq!(res.text(), "write");
 }
+
+fn literals(policy: PathPolicy) -> TestClient {
+    TestClient::new(
+        Churust::server()
+            .path_policy(policy)
+            .routing(|r| {
+                r.get("/@me", |_c: Call| async { "me" });
+                r.get("/users/{id}", |_c: Call| async { "user" });
+                r.get("/@team x", |_c: Call| async { "team" });
+                r.get("/a|b", |_c: Call| async { "pipe" });
+                r.get("/café", |_c: Call| async { "cafe" });
+            })
+            .build(),
+    )
+}
+
+#[tokio::test]
+async fn a_literal_elsewhere_does_not_claim_a_parameter_value() {
+    // `@me` is literal at the root, not under `/users`.
+    let res = literals(PathPolicy::Strict)
+        .get("/users/%40me")
+        .send()
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_literal_segment_has_exactly_one_spelling() {
+    let strict = literals(PathPolicy::Strict);
+    for (path, served) in [
+        ("/%40team%20x", false),
+        ("/@team%20x", true),
+        ("/a|b", false),
+        ("/a%7cb", false),
+        ("/a%7Cb", true),
+        ("/caf%c3%a9", false),
+        ("/caf%C3%A9", true),
+    ] {
+        let res = strict.get(path).send().await;
+        assert_eq!(res.status() == StatusCode::OK, served, "{path}");
+    }
+    let res = literals(PathPolicy::Redirect).get("/a|b").send().await;
+    assert_eq!(res.header("location"), Some("/a%7Cb"));
+}
+
+#[tokio::test]
+async fn a_host_guard_written_with_a_trailing_dot_still_matches() {
+    let client = TestClient::new(
+        Churust::server()
+            .routing(|r| {
+                r.get("/", |_c: Call| async { "ok" })
+                    .guard(churust_core::guard::host("example.com."));
+            })
+            .build(),
+    );
+    for host in ["example.com", "example.com."] {
+        let res = client.get("/").header("host", host).send().await;
+        assert_eq!(res.status(), StatusCode::OK, "{host}");
+    }
+}
+
+#[tokio::test]
+async fn a_literal_reached_after_backtracking_is_still_respelled() {
+    // `/users/...` is a static branch that leads nowhere for these requests, so
+    // `/{tenant}/...` serves them and `@admin` is literal there.
+    let client = TestClient::new(
+        Churust::server()
+            .routing(|r| {
+                r.get("/users/list", |_c: Call| async { "list" });
+                r.post("/users/@admin", |_c: Call| async { "write" });
+                r.get("/{tenant}/@admin", |_c: Call| async { "admin" });
+                r.get("/{tenant}/@files/{rest...}", |_c: Call| async { "file" });
+            })
+            .build(),
+    );
+    for alias in ["/users/%40admin", "/users/%40files/a"] {
+        let res = client.get(alias).send().await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{alias}");
+        let head = client.request(http::Method::HEAD, alias).send().await;
+        assert_eq!(head.status(), StatusCode::NOT_FOUND, "HEAD {alias}");
+    }
+    let res = client.get("/users/@admin").send().await;
+    assert_eq!(res.text(), "admin");
+}

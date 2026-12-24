@@ -26,3 +26,9 @@ fn an_empty_value_means_unset() {
     let config = apply("CHURUST_SERVER_PORT", "");
     assert_eq!(config.server.port, Config::default().server.port);
 }
+
+#[test]
+fn an_empty_host_means_unset() {
+    let config = apply("CHURUST_SERVER_HOST", "");
+    assert_eq!(config.server.host, Config::default().server.host);
+}

@@ -1335,9 +1335,11 @@ impl AppInner {
                 // `PathPolicy::Collapse` documents itself as, and why it is a
                 // migration step rather than a supported posture.
                 let canonical = crate::path::canonical_path(path);
-                let unescaped = inner
-                    .router
-                    .unescape_literals(canonical.as_deref().unwrap_or(path));
+                let unescaped = inner.router.respell_literals(
+                    &method,
+                    canonical.as_deref().unwrap_or(path),
+                    &call,
+                );
                 if let Some(canonical) = unescaped.or(canonical) {
                     if let Some(refusal) =
                         alias_response(inner.config.path_policy, canonical, call.uri())
