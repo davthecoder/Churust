@@ -4,8 +4,8 @@
 Run: python3 charts.py   (writes ../docs/assets/*.svg)
 
 The figures below are transcribed from
-`results/2026-08-01-linux-docker.md` and nowhere else — the six-app run at four
-workers, median of nine rounds. Before this they had drifted badly: the
+`results/`, except the throughput chart, which repeats the three-row table in
+README.md: four workers, median of nine rounds. Before this they had drifted badly: the
 throughput series said 699k/675k while its own alt text said 914k/880k, and
 neither matched any run. A chart and its description disagreeing is worse than
 either being stale, because a reader has no way to tell which one lied. Keeping them here rather
@@ -170,14 +170,13 @@ def fmt(n: float) -> str:
 # `bare hyper` is not a framework and is not a competitor: it is hyper and tokio
 # with nothing on top, serving the same bytes, and it is the floor any
 # hyper-based framework is measured against. It is drawn in the peer colour and
-# named as the floor so nobody reads it as a sixth contender.
+# named as the floor so nobody reads it as another contender.
+# From the table in README.md's Performance section (four workers, median of
+# nine). Only the runs measured on that configuration belong here.
 THROUGHPUT = [
-    ("actix-web", 890_387, False),
-    ("bare hyper (floor)", 873_574, False),
-    ("Churust", 798_184, True),
-    ("axum", 455_360, False),
-    ("Go net/http", 310_501, False),
-    ("Ktor (Netty)", 297_274, False),
+    ("actix-web", 916_364, False),
+    ("bare hyper (floor)", 895_073, False),
+    ("Churust", 816_986, True),
 ]
 
 
@@ -192,10 +191,10 @@ def chart_throughput() -> str:
         header(
             w,
             h,
-            "Requests per second by framework, keep-alive, four workers each",
-            "actix-web 890k, bare hyper 874k, Churust 798k, axum 455k, "
-            "Go net/http 311k, Ktor 297k requests per second. Higher is better; "
-            "actix-web leads and Churust is second of the frameworks.",
+            "Requests per second by server, keep-alive, four workers each",
+            "actix-web 916k, bare hyper 895k, Churust 817k requests per second. "
+            "Higher is better; actix-web leads. Bare hyper is the floor, not a "
+            "framework.",
             "tp",
         ),
         titles(
@@ -205,7 +204,7 @@ def chart_throughput() -> str:
     ]
 
     # Gridlines at clean values, behind the bars.
-    for gv in (200_000, 400_000, 600_000):
+    for gv in (200_000, 400_000, 600_000, 800_000):
         gx = x0 + (x1 - x0) * gv / peak
         out.append(
             f'<line class="grid" x1="{gx:.1f}" y1="{top - 8}" x2="{gx:.1f}" '
@@ -241,8 +240,7 @@ def chart_throughput() -> str:
         footnote(
             w,
             h - 22,
-            "Each server at the worker count that suits it: actix-web 4, Churust 6, the rest their default. "
-            "Every route returns a constant.",
+            "Bare hyper is hyper and tokio with no framework. Every route returns a constant.",
         )
     )
     out.append("</svg>")
