@@ -181,3 +181,50 @@ async fn a_trailing_slash_a_route_asked_for_is_not() {
         assert_eq!(res.status(), StatusCode::OK, "{path}");
     }
 }
+
+#[tokio::test]
+async fn an_escaped_literal_segment_is_an_alias() {
+    // `@` may be written either way on the wire, so `%40me` reaches `@me`
+    // while a `starts_with("/@me")` check sees something else.
+    let app = |policy| {
+        TestClient::new(
+            Churust::server()
+                .path_policy(policy)
+                .routing(|r| {
+                    r.get("/@me/keys", |_c: Call| async { "keys" });
+                    r.get("/a:b/{rest...}", |_c: Call| async { "wild" });
+                    r.get("/a b", |_c: Call| async { "space" });
+                    r.get("/users/{id}", |_c: Call| async { "user" });
+                })
+                .build(),
+        )
+    };
+    let strict = app(PathPolicy::Strict);
+    for alias in ["/%40me/keys", "/a%3Ab/x"] {
+        let res = strict.get(alias).send().await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{alias}");
+    }
+    // A space has to be escaped, and a path value may escape what it likes.
+    for path in ["/a%20b", "/users/ana%40example.com", "/@me/keys"] {
+        let res = strict.get(path).send().await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+    }
+    let res = app(PathPolicy::Redirect).get("/%40me/keys").send().await;
+    assert_eq!(res.header("location"), Some("/@me/keys"));
+}
+
+#[tokio::test]
+async fn a_slash_registered_for_one_method_exempts_only_that_one() {
+    let client = TestClient::new(
+        Churust::server()
+            .routing(|r| {
+                r.get("/admin", |_c: Call| async { "read" });
+                r.post("/admin/", |_c: Call| async { "write" });
+            })
+            .build(),
+    );
+    let res = client.get("/admin/").send().await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let res = client.post("/admin/").send().await;
+    assert_eq!(res.text(), "write");
+}

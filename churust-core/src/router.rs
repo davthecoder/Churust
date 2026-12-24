@@ -7,7 +7,7 @@
 
 use crate::handler::{boxed, BoxHandler, IntoHandler};
 use http::Method;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Render an `Allow` header value from the methods explicitly registered for a
 /// path, adding the ones the dispatcher answers implicitly.
@@ -138,8 +138,6 @@ struct Node {
     param: Option<(String, Box<Node>)>,      // {name}
     wildcard: Option<(String, BoxHandlers)>, // {name...} terminal
     handlers: BoxHandlers,
-    /// A pattern ending here was registered with a trailing slash.
-    slash: bool,
 }
 
 /// One registered route: a handler plus the guards that must pass for it to
@@ -148,6 +146,8 @@ struct Node {
 struct Candidate {
     guards: Vec<crate::guard::BoxGuard>,
     handler: BoxHandler,
+    /// The pattern was registered with a trailing slash.
+    slash: bool,
 }
 
 #[derive(Default, Clone)]
@@ -156,10 +156,14 @@ struct BoxHandlers(HashMap<Method, Vec<Candidate>>);
 impl BoxHandlers {
     /// The first candidate whose guards all pass.
     fn pick(&self, method: &Method, call: &crate::call::Call) -> Option<&BoxHandler> {
+        self.candidate(method, call).map(|c| &c.handler)
+    }
+
+    fn candidate(&self, method: &Method, call: &crate::call::Call) -> Option<&Candidate> {
         self.0
             .get(method)?
             .iter()
-            .find_map(|c| c.guards.iter().all(|g| g.check(call)).then_some(&c.handler))
+            .find(|c| c.guards.iter().all(|g| g.check(call)))
     }
 
     /// Methods with at least one registered route, guards ignored. Used for
@@ -192,6 +196,7 @@ impl BoxHandlers {
         entries.push(Candidate {
             guards: Vec::new(),
             handler,
+            slash: pattern.ends_with('/'),
         });
     }
 }
@@ -242,6 +247,9 @@ pub struct Router {
     /// was spelled, and anything reading this wants the spelling the
     /// application actually wrote.
     inventory: Vec<(Method, String)>,
+    /// Literal segments with a character, such as `@` or `:`, that a client can
+    /// send either as is or escaped.
+    reserved_statics: HashSet<String>,
 }
 
 impl Router {
@@ -320,10 +328,12 @@ impl Router {
                 );
                 node = entry.1.as_mut();
             } else {
+                if seg.bytes().all(is_literal) && seg.bytes().any(is_reserved) {
+                    self.reserved_statics.insert(seg.to_string());
+                }
                 node = node.statics.entry(seg.to_string()).or_default();
             }
         }
-        node.slash |= pattern.ends_with('/');
         node.handlers.push(method, pattern, handler);
     }
 
@@ -453,8 +463,8 @@ impl Router {
 
         let found = Self::walk_matching(&self.root, &decoded, 0, &mut params, &mut |node, _| {
             node.handlers
-                .pick(method, call)
-                .map(|handler| (handler, node.slash))
+                .candidate(method, call)
+                .map(|c| (&c.handler, c.slash))
         });
         if let Some((handler, slash)) = found {
             return BorrowedMatch::Found {
@@ -481,6 +491,33 @@ impl Router {
             }
             other => BorrowedMatch::Other(other),
         }
+    }
+
+    /// `path` with every escaped spelling of a literal route segment undone, or
+    /// `None` if it has none.
+    ///
+    /// Only for segments some route names literally: `%40` in a parameter value
+    /// is how clients ordinarily send an `@`, and is left alone.
+    pub(crate) fn unescape_literals(&self, path: &str) -> Option<String> {
+        if self.reserved_statics.is_empty() || !path.contains('%') {
+            return None;
+        }
+        let mut changed = false;
+        let segments: Vec<&str> = path
+            .split('/')
+            .map(|raw| {
+                match crate::path::decode_path_segment(raw)
+                    .and_then(|decoded| self.reserved_statics.get(decoded.as_ref()))
+                {
+                    Some(literal) if literal != raw => {
+                        changed = true;
+                        literal.as_str()
+                    }
+                    _ => raw,
+                }
+            })
+            .collect();
+        changed.then(|| segments.join("/"))
     }
 
     /// Attach a guard to the most recently registered route at
@@ -911,6 +948,16 @@ impl crate::handler::Handler for ScopedHandler {
 /// separator forges a segment, and `..` in `root.join(tail)` leaves the root.
 fn unfit_for_tail(segment: &str) -> bool {
     segment.contains('/') || segment.contains('\\') || segment == "." || segment == ".."
+}
+
+/// The reserved characters RFC 3986 lets a path segment hold unescaped.
+fn is_reserved(b: u8) -> bool {
+    b"!$&'()*+,;=:@".contains(&b)
+}
+
+/// Whether `b` can appear in a path segment without being escaped.
+fn is_literal(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~".contains(&b) || is_reserved(b)
 }
 
 fn split_segments(path: &str) -> Vec<&str> {
