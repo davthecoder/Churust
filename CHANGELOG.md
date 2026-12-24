@@ -15,6 +15,11 @@ whole set.
 
 ### Fixed
 
+- **`run_sharded` on Linux ignored a certificate it could not load.** Every
+  worker gave up silently, leaving a process that was running, served nothing,
+  and returned `Ok` at shutdown. It now fails at startup, as the other engines
+  do.
+
 - **SIGTERM now drains the server.** `start`, `run_sharded` and `start_unix`
   only listened for Ctrl-C, so `docker stop`, Kubernetes and systemd cut
   in-flight requests, or waited for SIGKILL when the server was PID 1.

@@ -141,3 +141,25 @@ fn a_tls_client_completes_its_handshake() {
         );
     });
 }
+
+#[test]
+fn a_certificate_that_cannot_be_loaded_stops_the_server() {
+    let app = Churust::server()
+        .tls("/nonexistent/cert.pem", "/nonexistent/key.pem")
+        .build();
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(churust_core::engine::serve_sharded(
+            app,
+            vec![addr],
+            2,
+            std::future::pending(),
+        ))
+    });
+
+    let result = finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the server stayed up with no usable certificate");
+    assert!(result.is_err(), "a broken certificate must be reported");
+}

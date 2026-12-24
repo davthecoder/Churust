@@ -1116,6 +1116,14 @@ fn serve_sharded_reuseport<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // Each worker loads the certificate again inside `serve_listener`, where a
+    // failure can only end that worker. Load it once here, where it can still
+    // stop the server.
+    #[cfg(feature = "tls")]
+    if let Some(t) = &app.config().tls {
+        acceptor_from_pem(&t.cert, &t.key)?;
+    }
+
     let (stop, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut handles = Vec::with_capacity(workers * addrs.len());
 
@@ -1146,10 +1154,13 @@ where
                                     return;
                                 }
                             };
-                            let _ = serve_listener(app, listener, limits, async move {
+                            let served = serve_listener(app, listener, limits, async move {
                                 let _ = rx.recv().await;
                             })
                             .await;
+                            if let Err(e) = served {
+                                tracing::error!(error = %e, "worker stopped serving");
+                            }
                         });
                     })?,
             );
