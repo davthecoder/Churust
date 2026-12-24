@@ -85,6 +85,15 @@ pub struct ServerConfig {
     /// Idle keep-alive in milliseconds; `0` disables connection reuse.
     /// Idle means no request in flight, so a slow handler is never cut off.
     pub keep_alive_ms: u64,
+    /// How long writing to a connection may make no progress before it is
+    /// closed, in milliseconds (default `30000`). `0` disables the bound.
+    ///
+    /// Covers a client that requests a response and stops reading it, which
+    /// [`request_timeout_ms`](Self::request_timeout_ms) cannot: that ends when
+    /// the handler returns. It is not a limit on how long a download takes.
+    /// Applies to HTTP/1 and HTTP/2 sockets, not to HTTP/3, and not to an
+    /// HTTP/2 stream whose peer keeps reading but withholds flow-control window.
+    pub write_timeout_ms: u64,
     /// Listen backlog.
     pub backlog: u32,
     /// Graceful-shutdown grace period in milliseconds; `0` waits forever.
@@ -148,6 +157,7 @@ impl Default for ServerConfig {
             ws_max_frame_bytes: 1 << 20,
             ws_max_message_bytes: 4 << 20,
             keep_alive_ms: 75_000,
+            write_timeout_ms: 30_000,
             backlog: 1024,
             shutdown_timeout_ms: 30_000,
             path_policy: crate::path::PathPolicy::Strict,
@@ -252,6 +262,7 @@ impl AppBuilder {
         self.config.ws_max_frame_bytes = cfg.server.ws_max_frame_bytes;
         self.config.ws_max_message_bytes = cfg.server.ws_max_message_bytes;
         self.config.keep_alive_ms = cfg.server.keep_alive_ms;
+        self.config.write_timeout_ms = cfg.server.write_timeout_ms;
         self.config.backlog = cfg.server.backlog;
         self.config.shutdown_timeout_ms = cfg.server.shutdown_timeout_ms;
         self.config.path_policy = cfg.server.path_policy;
@@ -309,6 +320,13 @@ impl AppBuilder {
     /// not made a request.
     pub fn keep_alive_ms(mut self, ms: u64) -> Self {
         self.config.keep_alive_ms = ms;
+        self
+    }
+
+    /// Close a connection whose writes make no progress for this long. See
+    /// [`ServerConfig::write_timeout_ms`]. `0` disables it.
+    pub fn write_timeout_ms(mut self, ms: u64) -> Self {
+        self.config.write_timeout_ms = ms;
         self
     }
 

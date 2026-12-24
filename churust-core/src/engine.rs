@@ -958,6 +958,102 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Sniffing<S> {
     }
 }
 
+/// Fails a write that has made no progress for `limit`.
+///
+/// Without this a peer that stops reading holds its connection, task and permit
+/// for ever. The clock runs only while a write is pending and restarts on every
+/// byte accepted, so a slow download is not cut off.
+struct WriteStall<S> {
+    inner: S,
+    /// `None` disables the bound.
+    limit: Option<std::time::Duration>,
+    /// Armed while a write is pending.
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteStall<S> {
+    fn new(inner: S, limit_ms: u64) -> Self {
+        Self {
+            inner,
+            limit: (limit_ms > 0).then(|| std::time::Duration::from_millis(limit_ms)),
+            stalled: None,
+        }
+    }
+
+    fn bound<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        polled: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        let Some(limit) = self.limit else {
+            return polled;
+        };
+        if polled.is_ready() {
+            self.stalled = None;
+            return polled;
+        }
+        let sleep = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteStall<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.bound(cx, polled)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        self.bound(cx, polled)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.bound(cx, polled)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.bound(cx, polled)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 /// Per-connection settings, resolved once from the app config.
 ///
 /// Grouped rather than passed individually: nine positional parameters is a
@@ -969,6 +1065,7 @@ struct ConnSettings {
     max_headers: usize,
     header_read_timeout_ms: u64,
     keep_alive_ms: u64,
+    write_timeout_ms: u64,
     h2_max_header_list_size: u32,
     h2_max_concurrent_streams: u32,
     pipeline_flush: bool,
@@ -982,6 +1079,7 @@ impl ConnSettings {
             max_headers: cfg.max_headers,
             header_read_timeout_ms: cfg.header_read_timeout_ms,
             keep_alive_ms: cfg.keep_alive_ms,
+            write_timeout_ms: cfg.write_timeout_ms,
             h2_max_header_list_size: cfg.h2_max_header_list_size,
             h2_max_concurrent_streams: cfg.h2_max_concurrent_streams,
             pipeline_flush: cfg.pipeline_flush,
@@ -1764,6 +1862,7 @@ async fn serve_stream<S>(
     // Taken as the raw stream rather than as an already-wrapped `TokioIo` so
     // the preface sniffing can be watched underneath it — see `Sniffing`.
     let negotiated = std::sync::Arc::new(Negotiated::default());
+    let stream = WriteStall::new(stream, cfg.write_timeout_ms);
     let io = TokioIo::new(Sniffing::new(stream, negotiated.clone()));
 
     // The idle watchdog needs to know when this connection last did anything.

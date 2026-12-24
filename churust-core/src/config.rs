@@ -113,6 +113,15 @@ pub struct ServerSection {
     /// not idle, and its connection is left alone. The timer restarts when a
     /// request finishes.
     pub keep_alive_ms: u64,
+    /// How long writing to a connection may make no progress before it is
+    /// closed, in milliseconds (default `30000`). `0` disables the bound.
+    ///
+    /// Covers a client that requests a response and stops reading it, which
+    /// [`request_timeout_ms`](Self::request_timeout_ms) cannot: that ends when
+    /// the handler returns. It is not a limit on how long a download takes.
+    /// Applies to HTTP/1 and HTTP/2 sockets, not to HTTP/3, and not to an
+    /// HTTP/2 stream whose peer keeps reading but withholds flow-control window.
+    pub write_timeout_ms: u64,
     /// Listen backlog: connections the kernel may queue before the accept loop
     /// reaches them (default `1024`).
     pub backlog: u32,
@@ -220,6 +229,7 @@ impl Default for ServerSection {
             ws_max_frame_bytes: 1 << 20,
             ws_max_message_bytes: 4 << 20,
             keep_alive_ms: 75_000,
+            write_timeout_ms: 30_000,
             backlog: 1024,
             shutdown_timeout_ms: 30_000,
             path_policy: crate::path::PathPolicy::Strict,
@@ -319,6 +329,9 @@ impl Config {
         }
         if let Some(v) = get("CHURUST_SERVER_KEEP_ALIVE_MS").and_then(|s| s.parse().ok()) {
             self.server.keep_alive_ms = v;
+        }
+        if let Some(v) = get("CHURUST_SERVER_WRITE_TIMEOUT_MS").and_then(|s| s.parse().ok()) {
+            self.server.write_timeout_ms = v;
         }
         if let Some(v) = get("CHURUST_SERVER_BACKLOG").and_then(|s| s.parse().ok()) {
             self.server.backlog = v;

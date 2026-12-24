@@ -33,6 +33,12 @@ whole set.
 
 ### Security
 
+- **A client that stopped reading held its connection for ever.** Nothing
+  bounded writing a response, so `max_connections` such clients stopped the
+  server accepting anything. A write that makes no progress for
+  `write_timeout_ms` (new, default 30 s, `0` disables) now closes the
+  connection. HTTP/3 is not covered.
+
 - **`Auth::jwt_hs256` accepted tokens that were not yet valid, and an empty
   secret.** A future `nbf` claim is now rejected, and an empty secret panics at
   construction: with one, anyone could sign a token. New `Jwt::issuer` and
