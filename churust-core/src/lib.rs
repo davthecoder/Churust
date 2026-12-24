@@ -41,7 +41,7 @@
 //! ```
 //!
 //! To actually serve traffic, call [`App::start`] (binds a socket and serves
-//! until Ctrl-C) or [`AppBuilder::start`].
+//! until Ctrl-C or SIGTERM) or [`AppBuilder::start`].
 
 #![deny(missing_docs)]
 #![doc(

@@ -200,6 +200,7 @@ where
 {
     let conn_cfg = ConnSettings::from(app.config());
     let nodelay = app.config().tcp_nodelay;
+    let stall_bound = conn_cfg.write_timeout_ms > 0;
     let shutdown_timeout_ms = app.config().shutdown_timeout_ms;
     let drain = Drain::new();
     let mut backoff = AcceptBackoff::default();
@@ -220,14 +221,18 @@ where
         // the `select!` means a saturated server never reaches the shutdown arm
         // — SIGTERM would hang until the orchestrator escalates to SIGKILL,
         // which is a worse failure than the unbounded drain this budget was
-        // added alongside. Both are cancel-safe: a cancelled slot returns its
-        // permit, and a cancelled `accept` has not taken a connection.
+        // added alongside. Cancelling is safe: a pending slot takes no permit,
+        // and a connection accepted but not yet slotted is simply closed.
         let acquire = async {
-            // Take the slot before accepting, so excess load waits in the
-            // kernel backlog — the client's problem — rather than as memory and
-            // descriptors in this process.
-            let slot = limits.connection_slot().await;
-            (slot, listener.accept().await)
+            // Accept before taking the slot: an idle listener holding one would
+            // starve a busy listener that shares the budget. Excess load still
+            // waits in the kernel backlog, bar one connection per listener.
+            let accepted = listener.accept().await;
+            let slot = match accepted {
+                Ok(_) => limits.connection_slot().await,
+                Err(_) => None,
+            };
+            (slot, accepted)
         };
 
         tokio::select! {
@@ -257,6 +262,9 @@ where
                             if let Err(e) = stream.set_nodelay(true) {
                             tracing::debug!(%peer, error = %e, "could not disable Nagle");
                             }
+                        }
+                        if stall_bound {
+                            report_stalls_promptly(&stream);
                         }
                         (stream, peer)
                     }
@@ -531,21 +539,6 @@ struct AcceptLimits {
 }
 
 impl AcceptLimits {
-    /// Like [`AcceptLimits::from`], but with the connection budget replaced.
-    ///
-    /// The sharded engine's `SO_REUSEPORT` path needs a *per-worker* budget:
-    /// every worker acquires a permit before it accepts, so several workers
-    /// drawing on one shared budget deadlock the moment the budget is smaller
-    /// than the number of workers — one worker holds the only permit while the
-    /// kernel hands the connection to another that is still waiting for one.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn with_connections(cfg: &crate::app::ServerConfig, connections: usize) -> Self {
-        let mut limits = Self::from(cfg);
-        limits.connections = (connections > 0)
-            .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(connections)));
-        limits
-    }
-
     fn from(cfg: &crate::app::ServerConfig) -> Self {
         // `0` means unlimited for every one of these, so a caller who does not
         // want a bound is not forced to invent a large number.
@@ -570,6 +563,20 @@ impl AcceptLimits {
             None => None,
         }
     }
+}
+
+/// Keep the unsent part of the send buffer small, so the socket turns writable
+/// as soon as the peer reads a little more.
+///
+/// Linux otherwise waits for a large share of an autotuned buffer to drain, and
+/// `write_timeout_ms` would take a slow download for a stalled one.
+fn report_stalls_promptly(stream: &tokio::net::TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_notsent_lowat(128 * 1024) {
+        tracing::debug!(error = %e, "could not bound unsent data");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
 }
 
 /// Capped exponential backoff for a failing `accept`.
@@ -973,6 +980,102 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Sniffing<S> {
     }
 }
 
+/// Fails a write that has made no progress for `limit`.
+///
+/// Without this a peer that stops reading holds its connection, task and permit
+/// for ever. The clock runs only while a write is pending and restarts on every
+/// byte accepted, so a slow download is not cut off.
+struct WriteStall<S> {
+    inner: S,
+    /// `None` disables the bound.
+    limit: Option<std::time::Duration>,
+    /// Armed while a write is pending.
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteStall<S> {
+    fn new(inner: S, limit_ms: u64) -> Self {
+        Self {
+            inner,
+            limit: (limit_ms > 0).then(|| std::time::Duration::from_millis(limit_ms)),
+            stalled: None,
+        }
+    }
+
+    fn bound<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        polled: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        let Some(limit) = self.limit else {
+            return polled;
+        };
+        if polled.is_ready() {
+            self.stalled = None;
+            return polled;
+        }
+        let sleep = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteStall<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.bound(cx, polled)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        self.bound(cx, polled)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_shutdown(cx);
+        self.bound(cx, polled)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.bound(cx, polled)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 /// Per-connection settings, resolved once from the app config.
 ///
 /// Grouped rather than passed individually: nine positional parameters is a
@@ -984,6 +1087,7 @@ struct ConnSettings {
     max_headers: usize,
     header_read_timeout_ms: u64,
     keep_alive_ms: u64,
+    write_timeout_ms: u64,
     h2_max_header_list_size: u32,
     h2_max_concurrent_streams: u32,
     pipeline_flush: bool,
@@ -997,6 +1101,7 @@ impl ConnSettings {
             max_headers: cfg.max_headers,
             header_read_timeout_ms: cfg.header_read_timeout_ms,
             keep_alive_ms: cfg.keep_alive_ms,
+            write_timeout_ms: cfg.write_timeout_ms,
             h2_max_header_list_size: cfg.h2_max_header_list_size,
             h2_max_concurrent_streams: cfg.h2_max_concurrent_streams,
             pipeline_flush: cfg.pipeline_flush,
@@ -1074,28 +1179,21 @@ where
     // Linux distributes accepted connections across SO_REUSEPORT listeners in
     // the kernel; nothing else here does. See `reuseport_listeners`.
     //
-    // Except when the connection cap is too small to divide. Each worker
-    // acquires a permit before accepting, so a budget shared across listeners
-    // starves: one worker holds the permit, the kernel delivers the connection
-    // to another, and nobody serves it. Splitting the budget per worker fixes
-    // that and keeps the total bounded — but only while there is at least one
-    // permit each to split. Below that the central acceptor is the only shape
-    // that honours the number the operator configured, and honouring a
-    // denial-of-service bound outranks the throughput of a configuration
-    // nobody runs in production.
+    // Every listener takes a permit before it accepts, so each idle one holds
+    // one. With at least a permit apiece they can share the single budget: the
+    // rest of it goes to whichever listener the kernel is busy sending to, and
+    // the total is exactly what was configured. With fewer, some listener would
+    // never accept, so the central acceptor is the only shape that honours the
+    // number.
     #[cfg(target_os = "linux")]
     {
         let cap = app.config().max_connections;
-        if cap == 0 || cap >= workers {
-            let per_worker = if cap == 0 { 0 } else { cap / workers };
-            let limits =
-                std::sync::Arc::new(AcceptLimits::with_connections(app.config(), per_worker));
+        if cap == 0 || cap >= workers * addrs.len() {
             serve_sharded_reuseport(app, addrs, workers, backlog, limits, shutdown)
         } else {
             serve_sharded_central(app, addrs, workers, backlog, limits, shutdown)
         }
     }
-    #[cfg(not(target_os = "linux"))]
     #[cfg(not(target_os = "linux"))]
     {
         serve_sharded_central(app, addrs, workers, backlog, limits, shutdown)
@@ -1116,6 +1214,14 @@ fn serve_sharded_reuseport<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    // Each worker loads the certificate again inside `serve_listener`, where a
+    // failure can only end that worker. Load it once here, where it can still
+    // stop the server.
+    #[cfg(feature = "tls")]
+    if let Some(t) = &app.config().tls {
+        acceptor_from_pem(&t.cert, &t.key)?;
+    }
+
     let (stop, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut handles = Vec::with_capacity(workers * addrs.len());
 
@@ -1146,10 +1252,13 @@ where
                                     return;
                                 }
                             };
-                            let _ = serve_listener(app, listener, limits, async move {
+                            let served = serve_listener(app, listener, limits, async move {
                                 let _ = rx.recv().await;
                             })
                             .await;
+                            if let Err(e) = served {
+                                tracing::error!(error = %e, "worker stopped serving");
+                            }
                         });
                     })?,
             );
@@ -1263,10 +1372,18 @@ where
             let limits = limits.clone();
             let senders = senders.clone();
             let mut rx = stop.subscribe();
+            let stall_bound = conn_cfg.write_timeout_ms > 0;
             loops.push(tokio::spawn(async move {
-                shard_accept_loop(listener, limits, senders, nodelay, async move {
-                    let _ = rx.recv().await;
-                })
+                shard_accept_loop(
+                    listener,
+                    limits,
+                    senders,
+                    nodelay,
+                    stall_bound,
+                    async move {
+                        let _ = rx.recv().await;
+                    },
+                )
                 .await
             }));
         }
@@ -1335,6 +1452,7 @@ async fn shard_accept_loop<F>(
     limits: std::sync::Arc<AcceptLimits>,
     senders: std::sync::Arc<Vec<tokio::sync::mpsc::UnboundedSender<Handoff>>>,
     nodelay: bool,
+    stall_bound: bool,
     shutdown: F,
 ) where
     F: Future<Output = ()>,
@@ -1344,9 +1462,15 @@ async fn shard_accept_loop<F>(
     tokio::pin!(shutdown);
 
     loop {
+        // Accept first, for the reason `serve_listener` gives: every address
+        // has a loop of its own, and they share one budget.
         let acquire = async {
-            let slot = limits.connection_slot().await;
-            (slot, listener.accept().await)
+            let accepted = listener.accept().await;
+            let slot = match accepted {
+                Ok(_) => limits.connection_slot().await,
+                Err(_) => None,
+            };
+            (slot, accepted)
         };
 
         tokio::select! {
@@ -1360,6 +1484,9 @@ async fn shard_accept_loop<F>(
                             if let Err(e) = stream.set_nodelay(true) {
                             tracing::debug!(%peer, error = %e, "could not disable Nagle");
                             }
+                        }
+                        if stall_bound {
+                            report_stalls_promptly(&stream);
                         }
                         (stream, peer)
                     }
@@ -1775,6 +1902,7 @@ async fn serve_stream<S>(
     // Taken as the raw stream rather than as an already-wrapped `TokioIo` so
     // the preface sniffing can be watched underneath it — see `Sniffing`.
     let negotiated = std::sync::Arc::new(Negotiated::default());
+    let stream = WriteStall::new(stream, cfg.write_timeout_ms);
     let io = TokioIo::new(Sniffing::new(stream, negotiated.clone()));
 
     // The idle watchdog needs to know when this connection last did anything.

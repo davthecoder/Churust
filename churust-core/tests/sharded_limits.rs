@@ -18,6 +18,13 @@ use std::time::Duration;
 /// Start a sharded server on an ephemeral port. Returns the port and the
 /// shutdown handle; dropping the handle stops the server and joins its threads.
 fn start(build: impl FnOnce(churust_core::AppBuilder) -> churust_core::AppBuilder) -> Server {
+    start_with(2, build)
+}
+
+fn start_with(
+    workers: usize,
+    build: impl FnOnce(churust_core::AppBuilder) -> churust_core::AppBuilder,
+) -> Server {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
     let port = probe.local_addr().expect("an address").port();
     drop(probe);
@@ -36,7 +43,7 @@ fn start(build: impl FnOnce(churust_core::AppBuilder) -> churust_core::AppBuilde
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let addr = format!("127.0.0.1:{port}").parse().expect("an address");
     let handle = std::thread::spawn(move || {
-        let _ = churust_core::engine::serve_sharded(app, vec![addr], 2, async move {
+        let _ = churust_core::engine::serve_sharded(app, vec![addr], workers, async move {
             let _ = rx.await;
         });
     });
@@ -163,4 +170,75 @@ fn an_in_flight_request_finishes_across_shutdown() {
         res.contains("200") && res.contains("slow"),
         "an in-flight request was dropped by shutdown instead of drained: {res:?}"
     );
+}
+
+#[test]
+fn the_cap_is_for_the_process_not_for_each_worker() {
+    let mut server = start_with(8, |b| b.max_connections(8).keep_alive_ms(30_000));
+
+    // As many listeners as slots, and every connection held open. The kernel
+    // will send several to one listener while others get none, and each of them
+    // still has to be served: a free slot is a free slot.
+    let mut held = Vec::new();
+    for i in 0..8 {
+        let mut sock = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+        let res = request(&mut sock, "/", Duration::from_secs(3));
+        assert!(res.contains("200"), "connection {i} of 8 was not served");
+        held.push(sock);
+    }
+
+    // And the cap is still a cap.
+    let mut ninth = TcpStream::connect(("127.0.0.1", server.port)).expect("connect");
+    let blocked = request(&mut ninth, "/", Duration::from_millis(500));
+    assert!(
+        blocked.is_empty(),
+        "a ninth connection was served: {blocked:?}"
+    );
+
+    drop(held);
+    server.stop();
+}
+
+#[test]
+fn a_small_cap_across_two_addresses_starves_neither() {
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("a free port")
+            .local_addr()
+            .expect("an address")
+            .port()
+    };
+    let ports = [free(), free()];
+    let app = Churust::server()
+        .max_connections(4)
+        .routing(|r| {
+            r.get("/", |_c: Call| async { "ok" });
+        })
+        .build();
+    let addrs = ports.map(|p| format!("127.0.0.1:{p}").parse().expect("an address"));
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        churust_core::engine::serve_sharded(app, addrs.to_vec(), 4, async move {
+            let _ = rx.await;
+        })
+    });
+    while TcpStream::connect(("127.0.0.1", ports[1])).is_err() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Eight listeners and four slots: each new connection may land on any of
+    // them, and every one has to be answered.
+    for i in 0..12 {
+        for port in ports {
+            let mut sock = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let res = request(&mut sock, "/", Duration::from_secs(3));
+            assert!(
+                res.contains("200"),
+                "connection {i} to {port} was not served"
+            );
+        }
+    }
+
+    let _ = tx.send(());
+    handle.join().expect("the server thread").expect("serving");
 }

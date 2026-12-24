@@ -501,15 +501,16 @@ impl RequestBuilder {
                             "refusing a redirect from https to http".into(),
                         ));
                     }
-                    // 303 always becomes a GET; 301 and 302 do in practice,
-                    // which every browser and every other client settled on
-                    // long ago. 307 and 308 preserve the method, which is the
-                    // whole reason they exist.
-                    if matches!(
-                        status,
-                        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
-                    ) && method != Method::HEAD
-                    {
+                    // 303 turns anything but HEAD into a GET. 301 and 302 do
+                    // so only to a POST, as Fetch specifies: rewriting a
+                    // DELETE or PUT would report success for something that
+                    // never happened. 307 and 308 preserve the method.
+                    let becomes_get = match status {
+                        StatusCode::SEE_OTHER => method != Method::HEAD,
+                        StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND => method == Method::POST,
+                        _ => false,
+                    };
+                    if becomes_get {
                         method = Method::GET;
                         body = Bytes::new();
                         // The headers that described the body have to leave

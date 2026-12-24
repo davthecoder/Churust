@@ -574,6 +574,153 @@ def chart_before_after() -> str:
     return "\n".join(out)
 
 
+# -----------------------------------------------------------------------------
+# 5. What the audit fixes cost
+# -----------------------------------------------------------------------------
+
+# From results/2026-12-24-audit-fixes.md: paired delta, median, min, max (%).
+FIX_COST = [
+    ("Keep-alive", -3.9, -11.8, 8.4),
+    ("Pipelined (depth 16)", -3.1, -7.0, 0.2),
+    ("New connection each", -1.4, -2.0, 5.7),
+]
+
+
+def chart_fix_cost() -> str:
+    w, h = 900, 290
+    x0, x1, top, gap = 190, 690, 100, 44
+    lo, hi = -15, 10
+
+    def px(v):
+        return x0 + (x1 - x0) * (v - lo) / (hi - lo)
+
+    out = [
+        header(
+            w,
+            h,
+            "Throughput change from the audit fixes",
+            "Median change in requests per second, with the lowest and highest "
+            "round: keep-alive -3.9% (-11.8 to +8.4), pipelined -3.1% (-7.0 to "
+            "+0.2), new connection per request -1.4% (-2.0 to +5.7).",
+            "fx",
+        ),
+        titles(
+            "Throughput after the audit fixes, against before",
+            "Change in requests per second · 7 paired rounds · dot is the median, line spans every round",
+        ),
+    ]
+    bottom = top + gap * (len(FIX_COST) - 1) + 20
+    for gv in (-15, -10, -5, 0, 5, 10):
+        cls = "axis" if gv == 0 else "grid"
+        out.append(
+            f'<line class="{cls}" x1="{px(gv):.1f}" y1="{top - 18}" x2="{px(gv):.1f}" y2="{bottom}" stroke-width="1"/>'
+        )
+        out.append(
+            f'<text class="mut" x="{px(gv):.1f}" y="{bottom + 16}" font-size="10.5" text-anchor="middle">{f"{gv:+d}" if gv else "0"}%</text>'
+        )
+    for i, (name, median, low, high) in enumerate(FIX_COST):
+        y = top + gap * i
+        out.append(
+            f'<text class="ink2" x="{x0 - 14}" y="{y + 4.5}" font-size="13" text-anchor="end">{esc(name)}</text>'
+        )
+        out.append(
+            f'<line class="acc-s" x1="{px(low):.1f}" y1="{y}" x2="{px(high):.1f}" y2="{y}" stroke-width="2"/>'
+        )
+        out.append(
+            f'<circle class="acc ring" cx="{px(median):.1f}" cy="{y}" r="6" stroke-width="2"/>'
+        )
+        out.append(
+            f'<text class="ink" x="{x1 + 16}" y="{y + 4.5}" font-size="13">{median:+.1f}%</text>'
+        )
+        out.append(
+            f'<text class="mut" x="{x1 + 68}" y="{y + 4.5}" font-size="11">{low:+.1f} to {high:+.1f}</text>'
+        )
+    out.append(
+        footnote(
+            w,
+            h - 36,
+            "All three medians are slightly negative, but every range reaches zero. The host was busy,",
+        )
+    )
+    out.append(footnote(w, h - 20, "and these figures cannot separate a small cost from noise."))
+    out.append("</svg>")
+    return "\n".join(out)
+
+
+# -----------------------------------------------------------------------------
+# 6. Brotli quality
+# -----------------------------------------------------------------------------
+
+# From results/2026-12-24-audit-fixes.md: label, milliseconds, output KB.
+BROTLI = [
+    ("brotli 4", 11, 227, False),
+    ("brotli 5 (new default)", 20, 168, True),
+    ("brotli 6", 25, 168, False),
+    ("brotli 9", 49, 116, False),
+    ("brotli 11 (old default)", 2147, 89, False),
+    ("gzip 6", 18, 245, False),
+]
+
+
+def chart_brotli() -> str:
+    w, row, gap, top = 900, 22, 14, 108
+    h = top + len(BROTLI) * (row + gap) + 52
+
+    out = [
+        header(
+            w,
+            h,
+            "Compression time and size by brotli quality",
+            "Compressing 1.9 MB of JSON. "
+            + ", ".join(f"{n}: {ms} ms, {kb} KB" for n, ms, kb, _ in BROTLI)
+            + ".",
+            "br",
+        ),
+        titles(
+            "Why brotli now defaults to quality 5",
+            "Compressing 1.9 MB of JSON · lower is better in both panels",
+        ),
+    ]
+    # Two panels, because milliseconds and kilobytes cannot share an axis.
+    for x0, width, heading, column, unit in (
+        (190, 250, "Time", 1, "ms"),
+        (560, 250, "Output size", 2, "KB"),
+    ):
+        peak = max(entry[column] for entry in BROTLI)
+        out.append(
+            f'<text class="ink2" x="{x0}" y="{top - 16}" font-size="12" font-weight="600">{heading}</text>'
+        )
+        y = top
+        for entry in BROTLI:
+            value, subject = entry[column], entry[3]
+            end = x0 + width * value / peak
+            out.append(f'<path class="{"acc" if subject else "peer"}" d="{bar_path(x0, y, end, row)}"/>')
+            out.append(
+                f'<text class="{"ink" if subject else "ink2"}" x="{end + 8:.1f}" y="{y + row / 2 + 4.5}" '
+                f'font-size="12">{value:,} {unit}</text>'
+            )
+            y += row + gap
+        out.append(
+            f'<line class="axis" x1="{x0}" y1="{top - 6}" x2="{x0}" y2="{y - gap + 4}" stroke-width="1"/>'
+        )
+    y = top
+    for name, _, _, subject in BROTLI:
+        out.append(
+            f'<text class="{"ink" if subject else "ink2"}" x="176" y="{y + row / 2 + 4.5}" font-size="12.5" '
+            f'font-weight="{"600" if subject else "400"}" text-anchor="end">{esc(name)}</text>'
+        )
+        y += row + gap
+    out.append(
+        footnote(
+            w,
+            h - 20,
+            "Synthetic, repetitive JSON, measured with the brotli command-line tool: real payloads will differ.",
+        )
+    )
+    out.append("</svg>")
+    return "\n".join(out)
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     charts = {
@@ -582,6 +729,8 @@ def main() -> None:
         "benchmark-p99-latency.svg": chart_p99(),
         "benchmark-cpu-per-request.svg": chart_cpu(),
         "benchmark-before-after.svg": chart_before_after(),
+        "benchmark-audit-fixes.svg": chart_fix_cost(),
+        "benchmark-brotli.svg": chart_brotli(),
     }
     for name, svg in charts.items():
         (OUT / name).write_text(svg + "\n", encoding="utf-8")

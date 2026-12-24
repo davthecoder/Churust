@@ -675,15 +675,23 @@ impl Auth {
     /// Builds a [`Jwt`] plugin that verifies HS256-signed JWT bearer tokens with
     /// an HMAC secret.
     ///
-    /// Uses the default `jsonwebtoken` validation for the `HS256` algorithm
-    /// (which, among other things, requires and checks an `exp` claim). Valid
-    /// tokens are decoded into the claims type `C` and inserted as the principal
-    /// for handlers to read with [`Principal<C>`].
+    /// Requires and checks an `exp` claim, and rejects a token whose `nbf` is
+    /// still in the future (both with 60 seconds of leeway for clock skew). A
+    /// token carrying `aud` is rejected unless [`Jwt::audience`] names it. Set
+    /// [`Jwt::issuer`] and [`Jwt::audience`] whenever the secret is shared with
+    /// anything else. Valid tokens are decoded into the claims type `C` and
+    /// inserted as the principal for handlers to read with [`Principal<C>`].
     ///
     /// # Parameters
     ///
     /// * `secret` — the shared HMAC secret bytes used to sign and verify tokens.
-    ///   The same bytes must be used by whatever issues the tokens.
+    ///   The same bytes must be used by whatever issues the tokens. Use at
+    ///   least 32 random bytes.
+    ///
+    /// # Panics
+    ///
+    /// If `secret` is empty, which would let anyone sign a token. This is what
+    /// an unset environment variable read with `unwrap_or_default` produces.
     ///
     /// # Gotcha
     ///
@@ -709,11 +717,32 @@ impl Auth {
     where
         C: serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
     {
+        assert!(!secret.is_empty(), "the JWT secret must not be empty");
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+        validation.validate_nbf = true;
         Jwt {
             key: jsonwebtoken::DecodingKey::from_secret(secret),
-            validation: jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+            validation,
             _c: PhantomData,
         }
+    }
+}
+
+impl<C> Jwt<C> {
+    /// Accept only tokens whose `iss` claim is `issuer`. A token without one is
+    /// rejected.
+    pub fn issuer(mut self, issuer: &str) -> Self {
+        self.validation.set_issuer(&[issuer]);
+        self.validation.required_spec_claims.insert("iss".into());
+        self
+    }
+
+    /// Accept only tokens whose `aud` claim is, or contains, `audience`. A token
+    /// without one is rejected.
+    pub fn audience(mut self, audience: &str) -> Self {
+        self.validation.set_audience(&[audience]);
+        self.validation.required_spec_claims.insert("aud".into());
+        self
     }
 }
 
@@ -883,6 +912,95 @@ mod tests {
             .await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.text(), "u42");
+    }
+
+    /// Status of a `Principal`-guarded route for a token carrying `claims`,
+    /// signed with `signed_with` and checked by `plugin`.
+    async fn jwt_status(
+        plugin: Jwt<serde_json::Value>,
+        signed_with: &[u8],
+        claims: serde_json::Value,
+    ) -> StatusCode {
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(signed_with),
+        )
+        .unwrap();
+        let app = Churust::server()
+            .install(plugin)
+            .routing(|r| {
+                r.get("/who", |_c: Principal<serde_json::Value>| async { "in" });
+            })
+            .build();
+        TestClient::new(app)
+            .get("/who")
+            .header("authorization", &format!("Bearer {token}"))
+            .send()
+            .await
+            .status()
+    }
+
+    const KEY: &[u8] = b"topsecret";
+    const FAR: u64 = 9_999_999_999;
+
+    fn hs256() -> Jwt<serde_json::Value> {
+        Auth::jwt_hs256(KEY)
+    }
+
+    #[tokio::test]
+    async fn jwt_expired_or_wrongly_signed_is_401() {
+        use serde_json::json;
+        let expired = jwt_status(hs256(), KEY, json!({"exp": 1})).await;
+        assert_eq!(expired, StatusCode::UNAUTHORIZED);
+        let forged = jwt_status(hs256(), b"other", json!({"exp": FAR})).await;
+        assert_eq!(forged, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn jwt_not_yet_valid_is_401() {
+        let claims = serde_json::json!({"exp": FAR, "nbf": FAR - 1});
+        assert_eq!(
+            jwt_status(hs256(), KEY, claims).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn jwt_issuer_must_be_present_and_match() {
+        use serde_json::json;
+        for (claims, expected) in [
+            (json!({"exp": FAR, "iss": "us"}), StatusCode::OK),
+            (json!({"exp": FAR, "iss": "them"}), StatusCode::UNAUTHORIZED),
+            (json!({"exp": FAR}), StatusCode::UNAUTHORIZED),
+        ] {
+            let got = jwt_status(hs256().issuer("us"), KEY, claims.clone()).await;
+            assert_eq!(got, expected, "{claims}");
+        }
+    }
+
+    #[tokio::test]
+    async fn jwt_audience_must_be_present_and_match() {
+        use serde_json::json;
+        for (claims, expected) in [
+            (json!({"exp": FAR, "aud": "api"}), StatusCode::OK),
+            (json!({"exp": FAR, "aud": ["web", "api"]}), StatusCode::OK),
+            (json!({"exp": FAR, "aud": "web"}), StatusCode::UNAUTHORIZED),
+            (json!({"exp": FAR}), StatusCode::UNAUTHORIZED),
+        ] {
+            let got = jwt_status(hs256().audience("api"), KEY, claims.clone()).await;
+            assert_eq!(got, expected, "{claims}");
+        }
+        // With no audience configured, a token meant for someone is not ours.
+        let got = jwt_status(hs256(), KEY, json!({"exp": FAR, "aud": "api"})).await;
+        assert_eq!(got, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    #[should_panic(expected = "must not be empty")]
+    fn jwt_refuses_an_empty_secret() {
+        let _ = Auth::jwt_hs256::<serde_json::Value>(b"");
     }
 
     #[derive(Clone)]

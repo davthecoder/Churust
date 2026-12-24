@@ -87,9 +87,9 @@ use tokio_util::io::{ReaderStream, StreamReader};
 /// Pieces a buffered body is cut into before being fed to the encoder.
 ///
 /// Compressing a large buffer in one call would occupy the runtime worker for
-/// the whole of it, and the default level is brotli quality 11 — seconds of CPU
-/// for a body of a few megabytes, during which nothing else scheduled on that
-/// worker runs, timers and the accept loop included. Yielding does not make the
+/// the whole of it — seconds of CPU for a few megabytes at [`Level::Best`],
+/// during which nothing else scheduled on that worker runs, timers and the
+/// accept loop included. Yielding does not make the
 /// encode any cheaper; it makes it interruptible, so the cost lands on one task
 /// rather than on everything sharing the worker with it.
 ///
@@ -144,7 +144,9 @@ impl Encoding {
 pub enum Level {
     /// Least CPU, largest output.
     Fastest,
-    /// The encoder's own default, which is what most deployments want.
+    /// A balance fit for compressing each response as it is sent: the codec's
+    /// default for gzip and deflate, and quality 5 for brotli, whose own default
+    /// of 11 costs seconds of CPU on a few megabytes.
     #[default]
     Default,
     /// Most CPU, smallest output. Worth it for a cached or static payload,
@@ -498,7 +500,13 @@ fn encode(body: Body, encoding: Encoding, level: Level) -> Body {
     };
 
     let reader = StreamReader::new(source);
-    let level = level.into();
+    // Brotli's own default is its maximum, which is for compressing an asset
+    // once, not every response: a few clients asking for `br` would otherwise
+    // saturate the server.
+    let level = match (encoding, level) {
+        (Encoding::Brotli, Level::Default) => async_compression::Level::Precise(5),
+        _ => level.into(),
+    };
     let encoded: std::pin::Pin<Box<dyn AsyncRead + Send>> = match encoding {
         Encoding::Brotli => {
             Box::pin(async_compression::tokio::bufread::BrotliEncoder::with_quality(reader, level))
@@ -718,6 +726,28 @@ mod tests {
         assert!(!compressible_by_default("image/jpeg"));
         assert!(!compressible_by_default("application/zip"));
         assert!(!compressible_by_default(""));
+    }
+
+    #[tokio::test]
+    async fn default_brotli_is_not_the_slowest_quality() {
+        // Brotli's own default is 11, which costs seconds of CPU on a few
+        // megabytes. That is for assets compressed once, not for every response.
+        let input: Bytes = (0..20_000)
+            .map(|i| format!("{{\"id\":{i},\"score\":{}}}", i * 7919 % 10_007))
+            .collect::<String>()
+            .into();
+        let size = |level| {
+            let body = encode(Body::Bytes(input.clone()), Encoding::Brotli, level);
+            async move {
+                let Body::Stream(stream) = body else {
+                    panic!("encode returns a stream")
+                };
+                stream
+                    .fold(0, |n, chunk| async move { n + chunk.unwrap().len() })
+                    .await
+            }
+        };
+        assert!(size(Level::Default).await > size(Level::Best).await);
     }
 
     #[tokio::test]

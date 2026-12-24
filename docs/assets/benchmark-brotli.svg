@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 376" width="900" height="376" role="img" aria-labelledby="br-t br-d">
+<title id="br-t">Compression time and size by brotli quality</title>
+<desc id="br-d">Compressing 1.9 MB of JSON. brotli 4: 11 ms, 227 KB, brotli 5 (new default): 20 ms, 168 KB, brotli 6: 25 ms, 168 KB, brotli 9: 49 ms, 116 KB, brotli 11 (old default): 2147 ms, 89 KB, gzip 6: 18 ms, 245 KB.</desc>
+<style>
+text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;}
+.s{fill:#fcfcfb}.ink{fill:#0b0b0b}.ink2{fill:#52514e}.mut{fill:#898781}.acc{fill:#2a78d6}.peer{fill:#898781}.s2{fill:#eb6834}.grid{stroke:#e1e0d9}.axis{stroke:#c3c2b7}.acc-s{stroke:#2a78d6}.s2-s{stroke:#eb6834}.ring{stroke:#fcfcfb}
+@media (prefers-color-scheme:dark){.s{fill:#1a1a19}.ink{fill:#ffffff}.ink2{fill:#c3c2b7}.mut{fill:#898781}.acc{fill:#3987e5}.peer{fill:#898781}.s2{fill:#d95926}.grid{stroke:#2c2c2a}.axis{stroke:#383835}.acc-s{stroke:#3987e5}.s2-s{stroke:#d95926}.ring{stroke:#1a1a19}}
+</style>
+<rect class="s" width="900" height="376" rx="10"/>
+<text class="ink" x="28" y="34" font-size="17" font-weight="600">Why brotli now defaults to quality 5</text><text class="mut" x="28" y="55" font-size="12.5">Compressing 1.9 MB of JSON · lower is better in both panels</text>
+<text class="ink2" x="190" y="92" font-size="12" font-weight="600">Time</text>
+<path class="peer" d="M190,108 h1.2808570097811014 v22 h-1.2808570097811014 Z"/>
+<text class="ink2" x="199.3" y="123.5" font-size="12">11 ms</text>
+<path class="acc" d="M190,144 h2.3288309268747014 v22 h-2.3288309268747014 Z"/>
+<text class="ink" x="200.3" y="159.5" font-size="12">20 ms</text>
+<path class="peer" d="M190,180 h2.911038658593384 v22 h-2.911038658593384 Z"/>
+<text class="ink2" x="200.9" y="195.5" font-size="12">25 ms</text>
+<path class="peer" d="M190,216 H191.70563577084303 A4,4 0 0 1 195.70563577084303,220 V234 A4,4 0 0 1 191.70563577084303,238 H190 Z"/>
+<text class="ink2" x="203.7" y="231.5" font-size="12">49 ms</text>
+<path class="peer" d="M190,252 H436.0 A4,4 0 0 1 440.0,256 V270 A4,4 0 0 1 436.0,274 H190 Z"/>
+<text class="ink2" x="448.0" y="267.5" font-size="12">2,147 ms</text>
+<path class="peer" d="M190,288 h2.0959478341872284 v22 h-2.0959478341872284 Z"/>
+<text class="ink2" x="200.1" y="303.5" font-size="12">18 ms</text>
+<line class="axis" x1="190" y1="102" x2="190" y2="314" stroke-width="1"/>
+<text class="ink2" x="560" y="92" font-size="12" font-weight="600">Output size</text>
+<path class="peer" d="M560,108 H787.6326530612245 A4,4 0 0 1 791.6326530612245,112 V126 A4,4 0 0 1 787.6326530612245,130 H560 Z"/>
+<text class="ink2" x="799.6" y="123.5" font-size="12">227 KB</text>
+<path class="acc" d="M560,144 H727.4285714285714 A4,4 0 0 1 731.4285714285714,148 V162 A4,4 0 0 1 727.4285714285714,166 H560 Z"/>
+<text class="ink" x="739.4" y="159.5" font-size="12">168 KB</text>
+<path class="peer" d="M560,180 H727.4285714285714 A4,4 0 0 1 731.4285714285714,184 V198 A4,4 0 0 1 727.4285714285714,202 H560 Z"/>
+<text class="ink2" x="739.4" y="195.5" font-size="12">168 KB</text>
+<path class="peer" d="M560,216 H674.3673469387755 A4,4 0 0 1 678.3673469387755,220 V234 A4,4 0 0 1 674.3673469387755,238 H560 Z"/>
+<text class="ink2" x="686.4" y="231.5" font-size="12">116 KB</text>
+<path class="peer" d="M560,252 H646.8163265306123 A4,4 0 0 1 650.8163265306123,256 V270 A4,4 0 0 1 646.8163265306123,274 H560 Z"/>
+<text class="ink2" x="658.8" y="267.5" font-size="12">89 KB</text>
+<path class="peer" d="M560,288 H806.0 A4,4 0 0 1 810.0,292 V306 A4,4 0 0 1 806.0,310 H560 Z"/>
+<text class="ink2" x="818.0" y="303.5" font-size="12">245 KB</text>
+<line class="axis" x1="560" y1="102" x2="560" y2="314" stroke-width="1"/>
+<text class="ink2" x="176" y="123.5" font-size="12.5" font-weight="400" text-anchor="end">brotli 4</text>
+<text class="ink" x="176" y="159.5" font-size="12.5" font-weight="600" text-anchor="end">brotli 5 (new default)</text>
+<text class="ink2" x="176" y="195.5" font-size="12.5" font-weight="400" text-anchor="end">brotli 6</text>
+<text class="ink2" x="176" y="231.5" font-size="12.5" font-weight="400" text-anchor="end">brotli 9</text>
+<text class="ink2" x="176" y="267.5" font-size="12.5" font-weight="400" text-anchor="end">brotli 11 (old default)</text>
+<text class="ink2" x="176" y="303.5" font-size="12.5" font-weight="400" text-anchor="end">gzip 6</text>
+<text class="mut" x="28" y="356" font-size="11">Synthetic, repetitive JSON, measured with the brotli command-line tool: real payloads will differ.</text>
+</svg>

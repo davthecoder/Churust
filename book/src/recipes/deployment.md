@@ -30,7 +30,7 @@ See [Configuration keys](../reference/config.md).
 | TLS | Terminate at reverse proxy **or** enable `tls` in-process |
 | Logs | `tracing` subscriber → stdout; ship to your aggregator |
 | Health | A cheap `GET /health` or `/ready` route |
-| Graceful stop | `shutdown_timeout_ms` bounds drain; send SIGTERM from orchestrator |
+| Graceful stop | SIGTERM or Ctrl-C drains; keep `shutdown_timeout_ms` (default 30 s) under the orchestrator's grace period (`docker stop` waits 10 s) |
 | Connections | Tune `max_connections`, keep-alive, timeouts for your traffic |
 
 ## Reverse proxy sketch (nginx)

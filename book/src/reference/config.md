@@ -18,6 +18,7 @@ Environment variables use the `CHURUST_` prefix with nested keys separated by
 | `max_body_bytes` | `1048576` | Max request body size |
 | `request_timeout_ms` | `30000` | Request timeout |
 | `keep_alive_ms` | `75000` | Idle keep-alive; `0` answers and closes |
+| `write_timeout_ms` | `30000` | Close a connection whose writes make no progress this long; `0` disables. HTTP/1 and HTTP/2 sockets only |
 | `max_connections` | `25000` | Concurrent connections; `0` unlimited |
 | `max_tls_handshakes` | `256` | Concurrent TLS handshakes (QUIC included) |
 | `tls_handshake_timeout_ms` | `10000` | Handshake (+ queue) deadline |
@@ -60,6 +61,12 @@ Requires the `tls` feature.
 | `cert` | Path to certificate PEM |
 | `key` | Path to private key PEM |
 
+## Strictness
+
+A missing file means defaults. A file that cannot be read or parsed stops
+startup, and so does an unknown table or key: keep your application's own
+settings in another file.
+
 ## Example file
 
 ```toml
@@ -69,6 +76,7 @@ port = 8080
 max_body_bytes = 1048576
 request_timeout_ms = 30000
 keep_alive_ms = 75000
+write_timeout_ms = 30000
 max_connections = 25000
 max_tls_handshakes = 256
 tls_handshake_timeout_ms = 10000

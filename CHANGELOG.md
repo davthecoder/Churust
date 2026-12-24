@@ -13,7 +13,69 @@ whole set.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The client turned a redirected `DELETE` or `PUT` into a `GET`.** A 301 or
+  302 rewrote every method but `HEAD`, so the caller saw a successful response
+  for a change that was never made. Only a `POST` is rewritten now, as Fetch
+  specifies; 303 still turns any method but `HEAD` into a `GET`.
+
+- **`run_sharded` on Linux served a fraction of `max_connections`.** Workers
+  shared one budget of `max_connections / workers`, so the default 25000 on
+  eight cores stopped at 3125, and with several addresses and a small cap some
+  listeners never accepted. They now share the configured number.
+
+- **`run_sharded` on Linux ignored a certificate it could not load.** Every
+  worker gave up silently, leaving a process that was running, served nothing,
+  and returned `Ok` at shutdown. It now fails at startup, as the other engines
+  do.
+
+- **SIGTERM now drains the server.** `start`, `run_sharded` and `start_unix`
+  only listened for Ctrl-C, so `docker stop`, Kubernetes and systemd cut
+  in-flight requests, or waited for SIGKILL when the server was PID 1.
+  `start_with_shutdown` and `start_on` are unchanged: they stop on the future
+  they are given.
+- A second SIGTERM during a drain now ends the process with status 143.
+
 ### Security
+
+- **Every brotli response was compressed at quality 11.** `Level::Default`
+  mapped to brotli's own default, its maximum, so a few clients asking for `br`
+  on large responses could saturate the server's CPU. It is now quality 5;
+  `Level::Best` still gives 11. Brotli responses are somewhat larger.
+
+- **A broken config file was replaced by the defaults.** A typo in
+  `churust.toml` dropped every setting, `[tls]` included, with only a warning
+  that is lost before logging is set up. `Config::load`, and so
+  `Churust::from_config`, now panics when the file exists but cannot be read or
+  parsed. A missing file still means defaults.
+
+  **Breaking:** unknown tables and keys are now errors, so a misspelt `[tsl]`
+  cannot be skipped. An application that kept its own settings in
+  `churust.toml` must move them to another file.
+
+- **A client that stopped reading held its connection for ever.** Nothing
+  bounded writing a response, so `max_connections` such clients stopped the
+  server accepting anything. A write that makes no progress for
+  `write_timeout_ms` (new, default 30 s, `0` disables) now closes the
+  connection. HTTP/3 is not covered.
+
+- **`Auth::jwt_hs256` accepted tokens that were not yet valid, and an empty
+  secret.** A future `nbf` claim is now rejected, and an empty secret panics at
+  construction: with one, anyone could sign a token. New `Jwt::issuer` and
+  `Jwt::audience` restrict which tokens are accepted, and require the claim.
+
+- **A concurrent request could undo a `RedisStore` logout.** A request that
+  loaded a session, and finished writing it after another request had logged the
+  visitor out, recreated the record under the same identifier, so a stolen or
+  old cookie started working again. An existing session is now only updated if
+  its record is still there (`SET ... XX`); otherwise nothing is written and no
+  cookie is reissued. The same holds for `Session::rotate`: if the record being
+  rotated is already gone, its contents are not copied to a new identifier.
+- A logout sent just before a Redis session was rotated now ends the rotated
+  session too. For 60 s the old identifier forwards to the new one.
+- `run_sharded` and servers with several addresses no longer hold a connection
+  slot while idle, which could leave a busy listener waiting with slots free.
 
 - **`run_sharded` served TLS ports in plaintext.** The sharded engine added in
   this cycle is a second accept path, and it was written without the TLS branch

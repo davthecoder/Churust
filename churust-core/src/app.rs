@@ -85,6 +85,17 @@ pub struct ServerConfig {
     /// Idle keep-alive in milliseconds; `0` disables connection reuse.
     /// Idle means no request in flight, so a slow handler is never cut off.
     pub keep_alive_ms: u64,
+    /// How long writing to a connection may make no progress before it is
+    /// closed, in milliseconds (default `30000`). `0` disables the bound.
+    ///
+    /// Covers a client that requests a response and stops reading it, which
+    /// [`request_timeout_ms`](Self::request_timeout_ms) cannot: that ends when
+    /// the handler returns. It is not a limit on how long a download takes.
+    /// Off Linux the kernel reports progress more coarsely, so a very slow
+    /// reader needs a longer value there.
+    /// Applies to HTTP/1 and HTTP/2 sockets, not to HTTP/3, and not to an
+    /// HTTP/2 stream whose peer keeps reading but withholds flow-control window.
+    pub write_timeout_ms: u64,
     /// Listen backlog.
     pub backlog: u32,
     /// Graceful-shutdown grace period in milliseconds; `0` waits forever.
@@ -148,6 +159,7 @@ impl Default for ServerConfig {
             ws_max_frame_bytes: 1 << 20,
             ws_max_message_bytes: 4 << 20,
             keep_alive_ms: 75_000,
+            write_timeout_ms: 30_000,
             backlog: 1024,
             shutdown_timeout_ms: 30_000,
             path_policy: crate::path::PathPolicy::Strict,
@@ -252,6 +264,7 @@ impl AppBuilder {
         self.config.ws_max_frame_bytes = cfg.server.ws_max_frame_bytes;
         self.config.ws_max_message_bytes = cfg.server.ws_max_message_bytes;
         self.config.keep_alive_ms = cfg.server.keep_alive_ms;
+        self.config.write_timeout_ms = cfg.server.write_timeout_ms;
         self.config.backlog = cfg.server.backlog;
         self.config.shutdown_timeout_ms = cfg.server.shutdown_timeout_ms;
         self.config.path_policy = cfg.server.path_policy;
@@ -309,6 +322,13 @@ impl AppBuilder {
     /// not made a request.
     pub fn keep_alive_ms(mut self, ms: u64) -> Self {
         self.config.keep_alive_ms = ms;
+        self
+    }
+
+    /// Close a connection whose writes make no progress for this long. See
+    /// [`ServerConfig::write_timeout_ms`]. `0` disables it.
+    pub fn write_timeout_ms(mut self, ms: u64) -> Self {
+        self.config.write_timeout_ms = ms;
         self
     }
 
@@ -594,7 +614,7 @@ impl AppBuilder {
         self.router.routes()
     }
 
-    /// Build the app and serve it until Ctrl-C — a shorthand for
+    /// Build the app and serve it until Ctrl-C or SIGTERM — a shorthand for
     /// `self.build().start().await`. Binds a socket, so it does not return until
     /// shutdown.
     ///
@@ -727,7 +747,7 @@ impl AppBuilder {
         self
     }
 
-    /// Serve on a Unix domain socket until Ctrl-C.
+    /// Serve on a Unix domain socket until Ctrl-C or SIGTERM.
     ///
     /// See [`engine::serve_unix`](crate::engine::serve_unix). Unix only.
     #[cfg(unix)]
@@ -996,8 +1016,8 @@ impl App {
     }
 
     /// Bind the configured address — plus anything [`AppBuilder::bind`] added —
-    /// and serve until Ctrl-C (SIGINT), then drain in-flight connections
-    /// gracefully. Does not return until shutdown.
+    /// and serve until Ctrl-C (SIGINT) or, on Unix, SIGTERM, then drain
+    /// in-flight connections gracefully. Does not return until shutdown.
     ///
     /// # Errors
     ///
@@ -1014,15 +1034,12 @@ impl App {
     /// # }
     /// ```
     pub async fn start(self) -> std::io::Result<()> {
-        self.start_with_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+        self.start_with_shutdown(shutdown_signal()).await
     }
 
     /// Bind and serve until the provided `shutdown` future resolves, then drain
-    /// gracefully. Use this to wire a custom shutdown signal (e.g. in tests, or
-    /// to combine SIGTERM with SIGINT).
+    /// gracefully. Use this to wire a custom shutdown signal, for example in
+    /// tests.
     ///
     /// Serves every address [`AppBuilder::bind`] registered as well as the
     /// configured `host:port`; a bind failure on any one of them aborts the
@@ -1093,16 +1110,14 @@ impl App {
         crate::engine::serve_on(self, listener, shutdown).await
     }
 
-    /// Serve on a Unix domain socket until Ctrl-C, then drain.
+    /// Serve on a Unix domain socket until Ctrl-C or SIGTERM, then drain.
     #[cfg(unix)]
     pub async fn start_unix(self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        crate::engine::serve_unix(self, path, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+        crate::engine::serve_unix(self, path, shutdown_signal()).await
     }
 
-    /// Serve with one single-threaded runtime per worker, until Ctrl-C. Blocks
+    /// Serve with one single-threaded runtime per worker, until Ctrl-C or, on
+    /// Unix, SIGTERM. Blocks
     /// the calling thread and builds its own runtimes, so call it from a plain
     /// `fn main` — **not** from inside `#[tokio::main]`.
     ///
@@ -1162,9 +1177,7 @@ impl App {
             n => n,
         };
         let addrs = self.bind_addrs()?;
-        crate::engine::serve_sharded(self, addrs, workers, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        crate::engine::serve_sharded(self, addrs, workers, shutdown_signal())
     }
 
     /// Consumes the handle rather than borrowing it, so the `Arc<AppInner>` the
@@ -1175,6 +1188,51 @@ impl App {
     async fn run_pipeline(self, call: Call) -> Response {
         Next::new(self.inner).run(call).await
     }
+}
+
+/// Resolves on Ctrl-C (SIGINT), or on Unix also on SIGTERM, which is what
+/// `docker stop`, Kubernetes and systemd send.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                exit_on_next_sigterm();
+                return;
+            }
+            Err(e) => tracing::warn!(error = %e, "SIGTERM will not drain the server"),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Tokio's handler outlives the drain's trigger, so without this a second
+/// SIGTERM would be swallowed and a stuck drain could only be SIGKILLed.
+///
+/// On its own thread because the runtime that saw the first signal may be
+/// dropped, or blocked joining workers, for the whole drain.
+#[cfg(unix)]
+fn exit_on_next_sigterm() {
+    use tokio::signal::unix::{signal, SignalKind};
+    std::thread::spawn(|| {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+                terminate.recv().await;
+                std::process::exit(128 + 15);
+            }
+        });
+    });
 }
 
 /// Whether a lookup actually found a handler.
