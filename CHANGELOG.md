@@ -13,6 +13,24 @@ whole set.
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies are on their latest stable releases**, among them
+  `jsonwebtoken` 12, `minijinja` 3, `tokio-tungstenite` 0.30, `toml` 1,
+  `hmac` 0.13, `sha2` 0.11, `base64` 0.23, `serde_html_form` 0.4, `h3` 0.0.9
+  and `syn` 3.
+
+- **TLS uses `aws-lc-rs` instead of `ring`**, which `rustls` deprecated, and
+  prefers the post-quantum `X25519MLKEM768` key exchange. A provider the
+  application installs for the process still wins.
+
+  **Building with TLS now needs a C compiler**, on Windows also the tools
+  `aws-lc-rs` documents, and cross-compiling takes more setup.
+
+  **Breaking:** `churust-templates` exposes `minijinja` 3 through
+  `Templates::configure` and `Templates::add`, so code using those types moves
+  to version 3 with it.
+
 ### Security
 
 - **An escaped spelling of a path slipped past prefix checks.** `/%61dmin`

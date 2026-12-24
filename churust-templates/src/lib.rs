@@ -309,7 +309,7 @@ impl Renderer {
         let rendered = self
             .0
             .get_template(name)
-            .and_then(|t| t.render(ctx))
+            .and_then(|t| t.render(minijinja::value::Serde(ctx)))
             .map_err(|e| {
                 Error::internal("template rendering failed")
                     .with_source(RenderFailure(format!("{name}: {e:#}")))

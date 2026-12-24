@@ -6,8 +6,16 @@
 use crate::pem::{load_certs, load_key};
 use std::io;
 use std::sync::Arc;
+use tokio_rustls::rustls::crypto::{aws_lc_rs, CryptoProvider};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
+
+/// The provider the application installed for the process, or else `aws-lc-rs`.
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()))
+}
 
 /// Build a [`TlsAcceptor`] from a PEM certificate chain and private key on disk.
 ///
@@ -27,7 +35,9 @@ use tokio_rustls::TlsAcceptor;
 pub fn acceptor_from_pem(cert_path: &str, key_path: &str) -> io::Result<TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

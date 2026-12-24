@@ -251,9 +251,9 @@ impl CookieStore {
 
     /// HMAC-SHA256 over the payload, hex-encoded.
     fn sign(&self, payload: &str) -> String {
-        use hmac::Mac;
+        use hmac::{KeyInit, Mac};
         // `new_from_slice` accepts any key length for HMAC, so this cannot fail.
-        let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(&self.key)
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.key)
             .expect("HMAC accepts a key of any length");
         mac.update(payload.as_bytes());
         let tag = mac.finalize().into_bytes();

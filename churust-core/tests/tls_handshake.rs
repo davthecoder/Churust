@@ -28,7 +28,7 @@ fn self_signed(dir: &std::path::Path) -> (String, String) {
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
     (
         cert_path.to_string_lossy().into_owned(),
         key_path.to_string_lossy().into_owned(),
@@ -119,9 +119,13 @@ async fn a_real_tls_request_still_works() {
     for der in rustls_pemfile::certs(&mut pem.as_slice()) {
         roots.add(der.unwrap()).unwrap();
     }
-    let client_cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_cfg));
     let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
 
@@ -209,6 +213,45 @@ async fn the_deadline_covers_the_queue_and_not_just_the_handshake() {
         "{PEERS} stalled handshakes took {elapsed:?} to clear against a {DEADLINE_MS}ms \
          deadline — the queue is not covered by it"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A client offering a post-quantum key exchange gets one.
+#[tokio::test]
+async fn the_server_agrees_a_post_quantum_key_exchange() {
+    let dir = temp_dir("pq");
+    let (cert, key) = self_signed(&dir);
+    let (l, addr) = bound().await;
+
+    let app = Churust::server().tls(cert.clone(), key).build();
+    let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(app.start_on(l, async {
+        let _ = rx.await;
+    }));
+
+    let pem = std::fs::read(&cert).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for der in rustls_pemfile::certs(&mut pem.as_slice()) {
+        roots.add(der.unwrap()).unwrap();
+    }
+    let client_cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("handshake");
+
+    let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
+    assert_eq!(group.name(), rustls::NamedGroup::X25519MLKEM768);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

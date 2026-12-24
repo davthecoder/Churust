@@ -21,7 +21,7 @@ fn self_signed(dir: &std::path::Path) -> (String, String) {
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
-    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
     (
         cert_path.to_string_lossy().into_owned(),
         key_path.to_string_lossy().into_owned(),
@@ -121,9 +121,13 @@ fn a_tls_client_completes_its_handshake() {
         for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
             roots.add(cert.unwrap()).unwrap();
         }
-        let cfg = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg));
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await

@@ -209,7 +209,9 @@ fn server_config_from_pem_with_limits(
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
 
-    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let mut tls = rustls::ServerConfig::builder_with_provider(crate::tls::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;

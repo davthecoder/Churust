@@ -2,7 +2,7 @@
 // other four: one process, one command, no build tool in the measured path.
 
 plugins {
-    kotlin("jvm") version "2.4.10"
+    kotlin("jvm") version "2.5.0"
     application
 }
 
@@ -11,12 +11,12 @@ repositories {
 }
 
 dependencies {
-    implementation("io.ktor:ktor-server-core-jvm:3.5.2")
-    implementation("io.ktor:ktor-server-netty-jvm:3.5.2")
+    implementation("io.ktor:ktor-server-core-jvm:3.6.3")
+    implementation("io.ktor:ktor-server-netty-jvm:3.6.3")
     // Ktor logs through SLF4J and prints a loud warning on every start without
     // a binding. The no-op binding keeps the measurement free of logging work
     // — the other four apps write nothing per request either.
-    implementation("org.slf4j:slf4j-nop:2.0.18")
+    implementation("org.slf4j:slf4j-nop:2.0.20")
 }
 
 kotlin {
