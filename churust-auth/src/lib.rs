@@ -647,7 +647,7 @@ fn decode_basic(header: &str) -> Option<(String, String)> {
 /// let token = encode(
 ///     &Header::default(),
 ///     &Claims { sub: "u1".into(), exp: 9_999_999_999 },
-///     &EncodingKey::from_secret(secret),
+///     &EncodingKey::from_secret(secret).unwrap(),
 /// ).unwrap();
 ///
 /// let app = Churust::server()
@@ -721,7 +721,8 @@ impl Auth {
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
         validation.validate_nbf = true;
         Jwt {
-            key: jsonwebtoken::DecodingKey::from_secret(secret),
+            key: jsonwebtoken::DecodingKey::from_secret(secret)
+                .expect("any non-empty secret is a valid HMAC key"),
             validation,
             _c: PhantomData,
         }
@@ -891,7 +892,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(secret),
+            &EncodingKey::from_secret(secret).unwrap(),
         )
         .unwrap();
 
@@ -925,7 +926,7 @@ mod tests {
         let token = encode(
             &Header::default(),
             &claims,
-            &EncodingKey::from_secret(signed_with),
+            &EncodingKey::from_secret(signed_with).unwrap(),
         )
         .unwrap();
         let app = Churust::server()

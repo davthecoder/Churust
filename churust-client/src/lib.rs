@@ -150,8 +150,15 @@ impl Client {
             // The HTTPS connector needs to be handed absolute URIs including
             // plaintext ones, so http stays enforceable rather than impossible.
             http.enforce_http(false);
+            // The provider the application installed for the process, or `aws-lc-rs`.
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| {
+                    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+                });
             hyper_rustls::HttpsConnectorBuilder::new()
-                .with_webpki_roots()
+                .with_provider_and_webpki_roots(provider)
+                .expect("the provider supports TLS 1.2 and 1.3")
                 .https_or_http()
                 .enable_all_versions()
                 .wrap_connector(http)

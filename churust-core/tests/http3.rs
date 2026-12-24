@@ -23,7 +23,7 @@ fn self_signed() -> Cert {
         .expect("a self-signed certificate for localhost");
     Cert {
         chain: vec![generated.cert.der().clone()],
-        key: rustls::pki_types::PrivateKeyDer::Pkcs8(generated.key_pair.serialize_der().into()),
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into()),
     }
 }
 
@@ -34,10 +34,14 @@ fn self_signed() -> Cert {
 /// h3 directly: a harness that reimplemented the serving loop would prove that
 /// quinn works, not that this crate does.
 async fn serve(app: churust_core::App, cert: &Cert) -> SocketAddr {
-    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_no_client_auth()
-        .with_single_cert(cert.chain.clone(), cert.key.clone_key())
-        .expect("the generated pair should be accepted");
+    let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+    .expect("the generated pair should be accepted");
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic config");
@@ -60,9 +64,13 @@ async fn connect_only(addr: SocketAddr, cert: &Cert) -> quinn::Connection {
     for der in &cert.chain {
         roots.add(der.clone()).expect("trust the test certificate");
     }
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic client config");
@@ -120,9 +128,13 @@ async fn request_head_with_headers(
     for der in &cert.chain {
         roots.add(der.clone()).expect("trust the test certificate");
     }
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic client config");
@@ -749,9 +761,13 @@ async fn a_stream_that_never_sends_headers_does_not_kill_the_connection() {
     for der in &cert.chain {
         roots.add(der.clone()).expect("trust the test certificate");
     }
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic client config");
@@ -845,9 +861,13 @@ async fn a_request_body_cut_short_by_a_reset_is_not_served_as_complete() {
     for der in &cert.chain {
         roots.add(der.clone()).expect("trust the test certificate");
     }
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic client config");
@@ -932,9 +952,13 @@ async fn a_streamed_body_that_fails_partway_does_not_look_complete() {
     for der in &cert.chain {
         roots.add(der.clone()).expect("trust the test certificate");
     }
-    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).expect("quic client config");

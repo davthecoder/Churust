@@ -118,16 +118,17 @@ serde = { version = "1", features = ["derive"] }
 # `Vec<T>` field is unrepresentable — which breaks checkbox groups and
 # `<select multiple>`, the ordinary HTML for a multi-value control.
 # `serde_html_form` is the same surface with repeated keys supported.
+# Held at 0.2: later releases read a blank `?sort=` as a value, not as absent.
 serde_html_form = "0.2"
 serde_json = "1"
 tracing = "0.1"
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
-base64 = "0.22"
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+base64 = "0.23"
 # Real MAC for signed session cookies. Both are RustCrypto, pure Rust, no_std
 # capable and pull nothing heavy — worth it to make a session a trust boundary
 # rather than a documented weakness.
-hmac = "0.12"
-sha2 = "0.10"
+hmac = "0.13"
+sha2 = "0.11"
 # Response compression. `async-compression` wraps the gzip/deflate/brotli
 # encoders in an `AsyncRead`, which is what lets a streamed body stay streamed
 # while being compressed instead of being collected first.
@@ -144,7 +145,7 @@ flate2 = "1"
 tokio-util = { version = "0.7", features = ["io"] }
 # Template rendering. Jinja2 syntax, one crate, no build script, and it does
 # not pull a second async runtime the way the larger engines do.
-minijinja = "2"
+minijinja = { version = "3", features = ["serde"] }
 # Redis-backed session storage. Default features off: the crate otherwise
 # brings a synchronous connection stack Churust never uses.
 # Default features off: the crate otherwise brings a synchronous connection
@@ -153,27 +154,27 @@ minijinja = "2"
 # the reconnect it provides is a few lines to do over a multiplexed connection.
 redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 # rustls for the client side, sharing the TLS stack the server already uses.
-# `ring` rather than aws-lc-rs: it is what churust-core's server TLS pulls, and
-# two providers in one binary is a runtime error waiting to happen.
+# The same provider as churust-core's server TLS: two in one binary is a runtime
+# error waiting to happen.
 hyper-rustls = { version = "0.27", default-features = false, features = [
   "http1",
   "http2",
-  "ring",
+  "aws-lc-rs",
   "tls12",
   "webpki-tokio",
 ] }
 # HTTP/3. quinn is the QUIC transport, h3 the protocol, h3-quinn the glue.
-# Default features off on quinn so it takes the same ring-backed rustls the
+# Default features off on quinn so it takes the same aws-lc-rs rustls the
 # server TLS already uses rather than pulling a second crypto provider.
 quinn = { version = "0.11", default-features = false, features = [
   "runtime-tokio",
-  "rustls-ring",
+  "rustls-aws-lc-rs",
 ] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 # OS entropy for session identifiers. Chosen over `rand` because a session
 # id needs the operating system CSPRNG and nothing else that crate offers.
 getrandom = "0.4"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
