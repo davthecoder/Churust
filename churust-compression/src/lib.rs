@@ -145,7 +145,7 @@ pub enum Level {
     /// Least CPU, largest output.
     Fastest,
     /// A balance fit for compressing each response as it is sent: the codec's
-    /// default for gzip and deflate, and quality 4 for brotli, whose own default
+    /// default for gzip and deflate, and quality 5 for brotli, whose own default
     /// of 11 costs seconds of CPU on a few megabytes.
     #[default]
     Default,
@@ -504,7 +504,7 @@ fn encode(body: Body, encoding: Encoding, level: Level) -> Body {
     // once, not every response: a few clients asking for `br` would otherwise
     // saturate the server.
     let level = match (encoding, level) {
-        (Encoding::Brotli, Level::Default) => async_compression::Level::Precise(4),
+        (Encoding::Brotli, Level::Default) => async_compression::Level::Precise(5),
         _ => level.into(),
     };
     let encoded: std::pin::Pin<Box<dyn AsyncRead + Send>> = match encoding {

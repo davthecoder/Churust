@@ -40,7 +40,7 @@ whole set.
 
 - **Every brotli response was compressed at quality 11.** `Level::Default`
   mapped to brotli's own default, its maximum, so a few clients asking for `br`
-  on large responses could saturate the server's CPU. It is now quality 4;
+  on large responses could saturate the server's CPU. It is now quality 5;
   `Level::Best` still gives 11. Brotli responses are somewhat larger.
 
 - **A broken config file was replaced by the defaults.** A typo in
