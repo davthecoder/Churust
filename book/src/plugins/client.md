@@ -38,7 +38,7 @@ println!("{} {}", res.status(), res.text()?);
 | --- | --- |
 | `.timeout(d)` | Overall / request timeout |
 | `.max_response_bytes(n)` | Response size cap |
-| `.max_redirects(n)` | Redirect limit |
+| `.max_redirects(n)` | Redirect limit. 303 becomes `GET`; 301/302 only rewrite a `POST`, so `PUT` and `DELETE` are repeated as sent |
 | `.auto_decompress(bool)` | Transparent decode |
 | `.default_header` / `.user_agent` | Defaults for all requests |
 

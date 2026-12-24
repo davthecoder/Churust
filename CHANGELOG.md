@@ -15,6 +15,11 @@ whole set.
 
 ### Fixed
 
+- **The client turned a redirected `DELETE` or `PUT` into a `GET`.** A 301 or
+  302 rewrote every method but `HEAD`, so the caller saw a successful response
+  for a change that was never made. Only a `POST` is rewritten now, as Fetch
+  specifies; 303 still turns any method but `HEAD` into a `GET`.
+
 - **`run_sharded` on Linux served a fraction of `max_connections`.** Workers
   shared one budget of `max_connections / workers`, so the default 25000 on
   eight cores stopped at 3125, and with several addresses and a small cap some
