@@ -12,6 +12,8 @@
 //! Callers must split on `/` **before** decoding. Decoding first would let
 //! `%2F` manufacture separators and forge extra path segments.
 
+use std::borrow::Cow;
+
 /// Percent-decode one path segment.
 ///
 /// Returns `None` when the input contains a malformed escape (`%zz`, a
@@ -63,8 +65,9 @@ pub(crate) fn decode_path_segment(raw: &str) -> Option<std::borrow::Cow<'_, str>
 /// - Caches key on the URL, so one resource occupies several entries and an
 ///   intermediary can disagree with the origin about identity.
 ///
-/// A **trailing** slash is not treated as an alias — see
-/// [`canonical_path`] for why removing it would break directory listings.
+/// A **trailing** slash added to a static or `{param}` route is an alias too:
+/// `/admin/` is not `/admin`. A wildcard route keeps both, because there the
+/// slash names a directory, and so does a route registered with the slash.
 ///
 /// Whatever the policy, `%2F` is never decoded into a separator: an encoded
 /// slash is data inside one segment, and decoding it early is how a
@@ -115,10 +118,13 @@ pub enum PathPolicy {
 
 /// The canonical spelling of `path`, or `None` if it is already canonical.
 ///
-/// Canonical means no *interior* empty segments — no repeated slashes.
+/// Canonical means no *interior* empty segments (no repeated slashes) and no
+/// percent-escape of an unreserved character (`A-Z a-z 0-9 - . _ ~`), which
+/// RFC 3986 makes the same URL: `/%61dmin` is `/admin`. Every other escape is
+/// kept, as is one that would turn a segment into `.` or `..`.
 ///
-/// **A trailing slash is deliberately left alone.** It is not merely
-/// cosmetic: it distinguishes a directory from a file. A listing served at
+/// **A trailing slash is deliberately left alone** here, because only the router
+/// knows whether it means something. It is not merely cosmetic: it distinguishes a directory from a file. A listing served at
 /// `/files/` emits bare relative links (`<a href="a.txt">`), which a browser
 /// resolves against the trailing slash; the same markup at `/files` would
 /// resolve to `/a.txt`. Rather than pick a spelling here, `StaticFiles`
@@ -137,25 +143,63 @@ pub enum PathPolicy {
 /// assert_eq!(canonical_path("/a/"), None);               // trailing slash is significant
 /// assert_eq!(canonical_path("//a//b").as_deref(), Some("/a/b"));
 /// assert_eq!(canonical_path("//a//b/").as_deref(), Some("/a/b/"));
+/// assert_eq!(canonical_path("/%61dmin").as_deref(), Some("/admin"));
+/// assert_eq!(canonical_path("/a%2Fb/%2E%2E"), None);
 /// ```
 pub fn canonical_path(path: &str) -> Option<String> {
     // The overwhelmingly common case, checked first so ordinary requests never
     // allocate.
-    if !path.contains("//") {
+    if !path.contains("//") && !path.contains('%') {
         return None;
     }
     let trailing = path.len() > 1 && path.ends_with('/');
     let joined: String = path
         .split('/')
         .filter(|s| !s.is_empty())
+        .map(unescape_unreserved)
         .collect::<Vec<_>>()
         .join("/");
-    Some(match (joined.is_empty(), trailing) {
+    let canonical = match (joined.is_empty(), trailing) {
         // `//` and `///` all mean the root.
         (true, _) => "/".to_string(),
         (false, true) => format!("/{joined}/"),
         (false, false) => format!("/{joined}"),
-    })
+    };
+    (canonical != path).then_some(canonical)
+}
+
+/// `segment` with the escapes of unreserved characters undone.
+fn unescape_unreserved(segment: &str) -> Cow<'_, str> {
+    if !segment.contains('%') {
+        return Cow::Borrowed(segment);
+    }
+    let mut out = String::with_capacity(segment.len());
+    let mut rest = segment;
+    while let Some(at) = rest.find('%') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let byte = rest
+            .get(1..3)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b));
+        match byte {
+            Some(b) => {
+                out.push(char::from(b));
+                rest = &rest[3..];
+            }
+            None => {
+                out.push('%');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    // A client or proxy would resolve these away, naming a different resource.
+    if out == "." || out == ".." {
+        return Cow::Borrowed(segment);
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

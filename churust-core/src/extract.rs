@@ -612,40 +612,12 @@ pub struct Payload(
 #[async_trait]
 impl FromCall for Payload {
     async fn from_call(mut call: Call) -> Result<Self> {
-        let route_limit = call.get::<RouteBodyLimit>().map(|RouteBodyLimit(n)| n);
         // An absent body is an empty stream rather than an error: a POST with
         // no body is a legitimate request, not a malformed one.
         let stream = call
             .body_stream()
             .unwrap_or_else(|| Box::pin(futures_util::stream::empty()));
-
-        let Some(max) = route_limit else {
-            // No route cap: the engine's server-wide `Limited` is the only
-            // bound, and it is already wrapped around this stream.
-            return Ok(Payload(stream));
-        };
-
-        // The engine enforces the server-wide cap before the stream is built,
-        // so this only ever *tightens*. Counting here rather than collecting
-        // keeps the streaming property: a body is refused at the byte that
-        // crosses the line, not after it has all been read.
-        use futures_util::StreamExt;
-        let mut seen = 0usize;
-        let counted = stream.map(move |chunk| match chunk {
-            Ok(bytes) => {
-                seen += bytes.len();
-                if seen > max {
-                    Err(Error::new(
-                        http::StatusCode::PAYLOAD_TOO_LARGE,
-                        "request body too large",
-                    ))
-                } else {
-                    Ok(bytes)
-                }
-            }
-            Err(e) => Err(e),
-        });
-        Ok(Payload(Box::pin(counted)))
+        Ok(Payload(stream))
     }
 }
 

@@ -46,21 +46,17 @@ async fn the_canonical_path_always_works() {
 }
 
 #[tokio::test]
-async fn a_trailing_slash_is_not_treated_as_an_alias() {
-    // Deliberate, and not an oversight. A directory listing served at `/files/`
-    // contains relative links like `<a href="a.txt">`, which a browser resolves
-    // against the trailing slash. Strip it and every link on the generated page
-    // resolves one level too high. The aliasing benefit is not worth serving
-    // broken HTML, and interior slashes — the ones that defeat a prefix check —
-    // are handled regardless.
-    for policy in [
-        PathPolicy::Strict,
-        PathPolicy::Redirect,
-        PathPolicy::Collapse,
-    ] {
-        let (status, body, _) = get(policy, "/admin/secret/").await;
-        assert_eq!(status, StatusCode::OK, "{policy:?}: {body}");
-    }
+async fn a_slash_added_to_a_plain_route_is_an_alias() {
+    // Only on wildcard routes does the slash carry meaning (a directory, whose
+    // relative links resolve against it). On any other it defeats an exact
+    // `path() == "/admin/secret"` check.
+    let (status, _, _) = get(PathPolicy::Strict, "/admin/secret/").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, location) = get(PathPolicy::Redirect, "/admin/secret/").await;
+    assert_eq!(status, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(location.as_deref(), Some("/admin/secret"));
+    let (status, body, _) = get(PathPolicy::Collapse, "/admin/secret/").await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "SECRET"));
 }
 
 #[tokio::test]

@@ -120,6 +120,8 @@ pub(crate) enum BorrowedMatch<'a> {
     Found {
         handler: &'a BoxHandler,
         params: crate::call::Params,
+        /// Whether the route itself was registered with a trailing slash.
+        slash: bool,
     },
     /// A wildcard match, which comes back from [`Router::route`] owned.
     OwnedFound {
@@ -136,6 +138,8 @@ struct Node {
     param: Option<(String, Box<Node>)>,      // {name}
     wildcard: Option<(String, BoxHandlers)>, // {name...} terminal
     handlers: BoxHandlers,
+    /// A pattern ending here was registered with a trailing slash.
+    slash: bool,
 }
 
 /// One registered route: a handler plus the guards that must pass for it to
@@ -319,6 +323,7 @@ impl Router {
                 node = node.statics.entry(seg.to_string()).or_default();
             }
         }
+        node.slash |= pattern.ends_with('/');
         node.handlers.push(method, pattern, handler);
     }
 
@@ -447,10 +452,16 @@ impl Router {
         let mut params = crate::call::Params::new();
 
         let found = Self::walk_matching(&self.root, &decoded, 0, &mut params, &mut |node, _| {
-            node.handlers.pick(method, call)
+            node.handlers
+                .pick(method, call)
+                .map(|handler| (handler, node.slash))
         });
-        if let Some(handler) = found {
-            return BorrowedMatch::Found { handler, params };
+        if let Some((handler, slash)) = found {
+            return BorrowedMatch::Found {
+                handler,
+                params,
+                slash,
+            };
         }
 
         // Nothing served it, so this is one of the slow paths — a 404, a 405 or
@@ -636,10 +647,7 @@ impl Router {
             // segments contain a separator is not a request this wildcard will
             // ever serve, so advertising its methods would promise a `200` that
             // routing has already decided against.
-            if segs[i..]
-                .iter()
-                .any(|s| s.contains('/') || s.contains('\\'))
-            {
+            if segs[i..].iter().any(|s| unfit_for_tail(s)) {
                 return;
             }
             for m in handlers.methods() {
@@ -818,10 +826,7 @@ impl Router {
             // `400` would overrule that sibling and report a malformed request
             // where there is none. The wildcard simply stops matching, so the
             // request lands on whatever else does, or on `404`.
-            if segs[i..]
-                .iter()
-                .any(|s| s.contains('/') || s.contains('\\'))
-            {
+            if segs[i..].iter().any(|s| unfit_for_tail(s)) {
                 return Some(Match::BadPath);
             }
             let rest = segs[i..].join("/");
@@ -900,6 +905,12 @@ impl crate::handler::Handler for ScopedHandler {
         let next = crate::pipeline::Next::with_endpoint(self.chain.clone(), self.endpoint.clone());
         Box::pin(next.run(call))
     }
+}
+
+/// Whether a decoded segment would change the meaning of a wildcard tail: a
+/// separator forges a segment, and `..` in `root.join(tail)` leaves the root.
+fn unfit_for_tail(segment: &str) -> bool {
+    segment.contains('/') || segment.contains('\\') || segment == "." || segment == ".."
 }
 
 fn split_segments(path: &str) -> Vec<&str> {

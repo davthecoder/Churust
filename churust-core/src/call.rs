@@ -287,6 +287,8 @@ impl Call {
             Some(rest) => rest.split(']').next().unwrap_or(rest),
             None => after_at.split(':').next().unwrap_or(after_at),
         };
+        // `example.com.` is the same host, fully qualified.
+        let host = host.strip_suffix('.').unwrap_or(host);
         (!host.is_empty()).then(|| host.to_string())
     }
 
@@ -634,17 +636,40 @@ impl Call {
     /// arrived buffered — from [`Call::new`] or a test client — yields a
     /// single-chunk stream, so a handler need not care which it got.
     ///
+    /// A route's own `max_body_bytes` applies too.
+    ///
     /// The server-wide `max_body_bytes` still applies: exceeding it surfaces as
     /// an error item in the stream rather than a `413`, because the response
     /// has usually begun by then.
     pub fn body_stream(&mut self) -> Option<BodyStream> {
-        match std::mem::replace(&mut self.body, RequestBody::Buffered(Bytes::new())) {
-            RequestBody::Stream(cell) => cell.lock().ok().and_then(|mut g| g.take()),
-            RequestBody::Buffered(b) if !b.is_empty() => {
-                Some(Box::pin(futures_util::stream::once(async move { Ok(b) })))
+        let stream: BodyStream =
+            match std::mem::replace(&mut self.body, RequestBody::Buffered(Bytes::new())) {
+                RequestBody::Stream(cell) => cell.lock().ok().and_then(|mut g| g.take())?,
+                RequestBody::Buffered(b) if !b.is_empty() => {
+                    Box::pin(futures_util::stream::once(async move { Ok(b) }))
+                }
+                RequestBody::Buffered(_) => return None,
+            };
+        let Some(crate::extract::RouteBodyLimit(max)) = self.get() else {
+            return Some(stream);
+        };
+
+        // The engine enforces the server-wide cap, so this only ever tightens.
+        // Counting keeps the streaming property: a body is refused at the byte
+        // that crosses the line, not after it has all been read.
+        use futures_util::StreamExt;
+        let mut seen = 0usize;
+        Some(Box::pin(stream.map(move |chunk| {
+            let bytes = chunk?;
+            seen += bytes.len();
+            if seen > max {
+                return Err(Error::new(
+                    http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body too large",
+                ));
             }
-            RequestBody::Buffered(_) => None,
-        }
+            Ok(bytes)
+        })))
     }
 
     /// Attach a streaming body. Used by the engine.
