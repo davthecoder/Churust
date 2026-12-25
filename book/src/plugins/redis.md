@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.3", features = ["redis"] }
+churust = { version = "0.4", features = ["redis"] }
 ```
 
 ## Why Redis?

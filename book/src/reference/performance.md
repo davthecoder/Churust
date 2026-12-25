@@ -3,7 +3,7 @@
 Churust is fast, and this page is about being precise rather than loud: what was
 measured, against what, on what, and what the number does not cover.
 
-![Requests per second under keep-alive HTTP/1.1 at four workers: actix-web 890k, bare hyper (the floor) 874k, Churust 798k, axum 455k, Go net/http 311k, Ktor 297k. actix-web leads; Churust is second of the frameworks.](https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-throughput.svg)
+![Requests per second under keep-alive HTTP/1.1 at four workers: actix-web 916k, bare hyper (the floor) 895k, Churust 817k. actix-web leads.](https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-throughput.svg)
 
 | keep-alive, 4 workers, median of 9 | req/s | vs. Churust | server CPU µs/req | p99 |
 |---|---:|---:|---:|---:|

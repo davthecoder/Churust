@@ -12,8 +12,8 @@ a new release, not as patches to old ones.
 
 | Version | Supported |
 | --- | --- |
-| 0.3.x | yes |
-| < 0.3 | no |
+| 0.4.x | yes |
+| < 0.4 | no |
 
 While Churust is pre-1.0, a security fix may land in a minor release with a
 breaking change if that is what correctness requires.

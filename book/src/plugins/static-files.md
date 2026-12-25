@@ -6,7 +6,7 @@
 ## Enable static files
 
 ```toml
-churust = { version = "0.3", features = ["fs"] }
+churust = { version = "0.4", features = ["fs"] }
 ```
 
 ## Serve a directory

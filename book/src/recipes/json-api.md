@@ -7,7 +7,7 @@ shape as [`examples/api`](https://github.com/davthecoder/Churust/tree/main/examp
 
 ```toml
 [dependencies]
-churust = { version = "0.3", features = ["full"] }
+churust = { version = "0.4", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
 

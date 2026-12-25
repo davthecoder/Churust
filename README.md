@@ -52,10 +52,11 @@ async fn main() -> std::io::Result<()> {
 
 ```toml
 [dependencies]
-churust = "0.3"
+churust = "0.4"
 ```
 
-That is the whole dependency list. Churust re-exports the runtime it is built
+That is all the example above needs. Later examples also use `serde`,
+`futures-util` and `bytes`, which you add yourself. Churust re-exports the runtime it is built
 on as `churust::tokio`, and `#[churust::main]` uses that re-export, so no
 separate `tokio` entry is needed. Add one only if you want a tokio feature
 Churust does not enable — Cargo unifies the two.
@@ -65,7 +66,7 @@ Plugins and transports are opt-in features on the umbrella crate — depend on
 directly:
 
 ```toml
-churust = { version = "0.3", features = ["full", "ws", "fs", "tls"] }
+churust = { version = "0.4", features = ["full", "ws", "fs", "tls"] }
 ```
 
 | Feature | Pulls in | Gives you |
@@ -87,7 +88,10 @@ churust = { version = "0.3", features = ["full", "ws", "fs", "tls"] }
 | `tls` | `churust-core/tls` | rustls-backed HTTPS |
 | `http3` | `churust-core/http3` | HTTP/3 over QUIC (implies `tls`) |
 
-Default features are empty, so a plain `churust = "0.3"` compiles the core
+Since 0.4.0, `tls`, `http3` and `client-tls` use `aws-lc-rs`, so
+building them needs a C compiler, and cross-compiling takes more setup.
+
+Default features are empty, so a plain `churust = "0.4"` compiles the core
 engine and nothing else.
 
 Every Churust crate is released in lockstep on one version number, so
@@ -110,8 +114,9 @@ Every Churust crate is released in lockstep on one version number, so
   routing failures.
 - **Request correlation** — a request id on every log line, echoed as
   `x-request-id`, continuing an inbound W3C `traceparent`.
-- **Built-in plugins** — JSON content negotiation, request logging, CORS, and
-  authentication (Bearer / Basic / JWT).
+- **Built-in plugins** — JSON content negotiation, request logging, CORS,
+  authentication (Bearer / Basic / JWT), rate limiting, compression and
+  templates.
 - **Cookies and sessions** — a cookie primitive with safe defaults
   (`HttpOnly`, `SameSite=Lax`), and HMAC-SHA256 signed cookie sessions.
 - **Streaming request bodies** — `Payload` reads an upload incrementally, so it
@@ -186,7 +191,7 @@ Every Churust crate is released in lockstep on one version number, so
 ## Performance
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-throughput.svg" alt="Requests per second under keep-alive HTTP/1.1 at four workers: actix-web 890k, bare hyper (the floor) 874k, Churust 798k, axum 455k, Go net/http 311k, Ktor 297k. actix-web leads; Churust is second of the frameworks." width="900" />
+  <img src="https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-throughput.svg" alt="Requests per second under keep-alive HTTP/1.1 at four workers: actix-web 916k, bare hyper (the floor) 895k, Churust 817k. actix-web leads." width="900" />
 </p>
 
 Six servers, three routes, byte-identical responses, on a Linux kernel. One
@@ -228,9 +233,9 @@ Three more things worth knowing before quoting any of it:
   core, which is a starting point rather than an answer — sweep it. Both
   Churust and actix-web peak away from that default on this machine.
 - **The benchmark turns Churust's security headers off** so all six apps do
-  equal work. Your deployment will not, and that layer costs real time. It is
-  the next thing being fixed, and it is worth more to actual users than anything
-  in the table above.
+  equal work. Your deployment will not, and that layer costs real time, which
+  [`churust-core/benches/headers.rs`](churust-core/benches/headers.rs) measures
+  on its own.
 - **Every route returns a constant.** This is dispatch overhead. It says nothing
   about an application that talks to a database — where all six of these
   frameworks are dominated by the database.
@@ -245,7 +250,7 @@ Full method, every caveat, and the numbers behind the charts:
 [`benchmarks/README.md`](benchmarks/README.md) ·
 [`benchmarks/results/`](benchmarks/results/)
 
-### Cost of the hardening fixes (unreleased)
+### Cost of the hardening fixes (0.4.0)
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-audit-fixes.svg" alt="Change in requests per second after the audit fixes, median and range over seven rounds: keep-alive -3.9% (-11.8 to +8.4), pipelined -3.1% (-7.0 to +0.2), new connection per request -1.4% (-2.0 to +5.7)." width="900" />
@@ -362,7 +367,7 @@ r.get("/echo", |ws: WebSocketUpgrade| async move {
 ```
 
 ```toml
-churust = { version = "0.3", features = ["ws"] }
+churust = { version = "0.4", features = ["ws"] }
 ```
 
 See [`examples/chat`](https://github.com/davthecoder/Churust/tree/main/examples/chat) for an echo endpoint plus a broadcast room.
@@ -395,7 +400,7 @@ paths, symlink escapes) with `404`, and streams the file in chunks. See
 [`examples/static`](https://github.com/davthecoder/Churust/tree/main/examples/static).
 
 ```toml
-churust = { version = "0.3", features = ["fs"] }
+churust = { version = "0.4", features = ["fs"] }
 ```
 
 ## Core concepts
@@ -448,6 +453,7 @@ DSL setters override. Example: `CHURUST_SERVER_PORT=9090`.
 
 ### Testing
 ```rust
+use churust::prelude::*;
 use churust::TestClient;
 
 let app = build_app();
@@ -479,7 +485,7 @@ releases until 1.0.
 
 Everything documented above works today:
 
-- **Core** — routing, hybrid extractors, the four plugins, named phases, layered
+- **Core** — routing, hybrid extractors, the built-in plugins, named phases, layered
   config, typed state, timeouts, TLS, `#[churust::main]`
 - **WebSockets** — opt-in `ws` feature
 - **Streaming bodies** — the always-on `Body` type

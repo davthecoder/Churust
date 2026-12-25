@@ -37,10 +37,10 @@ All features on the `churust` crate. **Default features are empty.**
 ## Examples
 
 ```toml
-churust = "0.3"
-churust = { version = "0.3", features = ["full"] }
-churust = { version = "0.3", features = ["full", "ws", "fs", "tls"] }
-churust = { version = "0.3", features = ["client-tls", "openapi"] }
+churust = "0.4"
+churust = { version = "0.4", features = ["full"] }
+churust = { version = "0.4", features = ["full", "ws", "fs", "tls"] }
+churust = { version = "0.4", features = ["client-tls", "openapi"] }
 ```
 
 Lockstep versioning: every `churust-*` crate shares the umbrella version.

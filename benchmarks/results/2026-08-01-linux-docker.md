@@ -16,8 +16,6 @@ there reports **691k** here. Nothing about Churust changed; the kernel did.
 
 ## Keep-alive, no pipelining — the realistic shape
 
-![Requests per second by framework](../../docs/assets/benchmark-throughput.svg)
-
 | framework | req/s | vs. Churust | server CPU µs/req | p99 latency | spread across 5 rounds |
 |---|---:|---:|---:|---:|---|
 | churust | 757,930 | — | 8.39 | 246 µs | 711,304–771,400 |

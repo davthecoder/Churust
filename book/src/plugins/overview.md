@@ -34,7 +34,7 @@ features. Enable only what you need.
 ## Pattern
 
 ```toml
-churust = { version = "0.3", features = ["json", "auth"] }
+churust = { version = "0.4", features = ["json", "auth"] }
 ```
 
 ```rust

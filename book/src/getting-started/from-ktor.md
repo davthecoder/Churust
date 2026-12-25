@@ -137,7 +137,7 @@ Enable features in `Cargo.toml` the same way you would add dependencies in
 Gradle — then `install` only what you compiled in:
 
 ```toml
-churust = { version = "0.3", features = ["full"] }
+churust = { version = "0.4", features = ["full"] }
 ```
 
 See [Installation & features](installation.md) and
