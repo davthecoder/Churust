@@ -7,7 +7,7 @@ Implies `tls` / QUIC credentials.
 ## Enable
 
 ```toml
-churust = { version = "0.3", features = ["http3"] }
+churust = { version = "0.4", features = ["http3"] }
 ```
 
 ## What you get

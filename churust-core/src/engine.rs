@@ -41,7 +41,7 @@ fn refuse_tls_without_the_feature(app: &App) -> std::io::Result<()> {
             std::io::ErrorKind::InvalidInput,
             "TLS is configured but this binary was built without the `tls` feature, \
              so the listener would serve plaintext on a port configured for HTTPS. \
-             Enable the feature (`churust = { version = \"0.3\", features = [\"tls\"] }`) \
+             Enable the feature (`churust = { version = \"0.4\", features = [\"tls\"] }`) \
              or remove the TLS configuration.",
         ));
     }

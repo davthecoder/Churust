@@ -52,7 +52,7 @@ async fn main() -> std::io::Result<()> {
 
 ```toml
 [dependencies]
-churust = "0.3"
+churust = "0.4"
 ```
 
 That is all the example above needs. Later examples also use `serde`,
@@ -66,7 +66,7 @@ Plugins and transports are opt-in features on the umbrella crate — depend on
 directly:
 
 ```toml
-churust = { version = "0.3", features = ["full", "ws", "fs", "tls"] }
+churust = { version = "0.4", features = ["full", "ws", "fs", "tls"] }
 ```
 
 | Feature | Pulls in | Gives you |
@@ -88,10 +88,10 @@ churust = { version = "0.3", features = ["full", "ws", "fs", "tls"] }
 | `tls` | `churust-core/tls` | rustls-backed HTTPS |
 | `http3` | `churust-core/http3` | HTTP/3 over QUIC (implies `tls`) |
 
-From the next release, `tls`, `http3` and `client-tls` use `aws-lc-rs`, so
+Since 0.4.0, `tls`, `http3` and `client-tls` use `aws-lc-rs`, so
 building them needs a C compiler, and cross-compiling takes more setup.
 
-Default features are empty, so a plain `churust = "0.3"` compiles the core
+Default features are empty, so a plain `churust = "0.4"` compiles the core
 engine and nothing else.
 
 Every Churust crate is released in lockstep on one version number, so
@@ -250,7 +250,7 @@ Full method, every caveat, and the numbers behind the charts:
 [`benchmarks/README.md`](benchmarks/README.md) ·
 [`benchmarks/results/`](benchmarks/results/)
 
-### Cost of the hardening fixes (unreleased)
+### Cost of the hardening fixes (0.4.0)
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/davthecoder/Churust/main/docs/assets/benchmark-audit-fixes.svg" alt="Change in requests per second after the audit fixes, median and range over seven rounds: keep-alive -3.9% (-11.8 to +8.4), pipelined -3.1% (-7.0 to +0.2), new connection per request -1.4% (-2.0 to +5.7)." width="900" />
@@ -367,7 +367,7 @@ r.get("/echo", |ws: WebSocketUpgrade| async move {
 ```
 
 ```toml
-churust = { version = "0.3", features = ["ws"] }
+churust = { version = "0.4", features = ["ws"] }
 ```
 
 See [`examples/chat`](https://github.com/davthecoder/Churust/tree/main/examples/chat) for an echo endpoint plus a broadcast room.
@@ -400,7 +400,7 @@ paths, symlink escapes) with `404`, and streams the file in chunks. See
 [`examples/static`](https://github.com/davthecoder/Churust/tree/main/examples/static).
 
 ```toml
-churust = { version = "0.3", features = ["fs"] }
+churust = { version = "0.4", features = ["fs"] }
 ```
 
 ## Core concepts

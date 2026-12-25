@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.3", features = ["ratelimit"] }
+churust = { version = "0.4", features = ["ratelimit"] }
 ```
 
 ## Install

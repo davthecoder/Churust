@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.3", features = ["auth"] }
+churust = { version = "0.4", features = ["auth"] }
 ```
 
 ## Model

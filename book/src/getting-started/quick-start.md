@@ -17,14 +17,14 @@ cd hello-churust
 ## 2. Add Churust
 
 ```bash
-cargo add churust@0.3
+cargo add churust@0.4
 ```
 
 Or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-churust = "0.3"
+churust = "0.4"
 ```
 
 That is the whole dependency list for a minimal server. Churust re-exports the

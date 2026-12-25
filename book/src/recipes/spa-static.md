@@ -6,7 +6,7 @@ Serve a frontend build directory and optional dynamic routes.
 
 ```toml
 [dependencies]
-churust = { version = "0.3", features = ["fs"] }
+churust = { version = "0.4", features = ["fs"] }
 ```
 
 ## Pattern

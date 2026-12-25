@@ -7,7 +7,7 @@ WebSocket echo + broadcast room from
 
 ```toml
 [dependencies]
-churust = { version = "0.3", features = ["ws"] }
+churust = { version = "0.4", features = ["ws"] }
 ```
 
 ## Code

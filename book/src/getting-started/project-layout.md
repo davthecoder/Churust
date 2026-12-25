@@ -21,7 +21,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-churust = { version = "0.3", features = ["full"] }
+churust = { version = "0.4", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 ```
 

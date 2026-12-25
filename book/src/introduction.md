@@ -75,7 +75,7 @@ async fn main() -> std::io::Result<()> {
 
 Published on [crates.io](https://crates.io/crates/churust). Pre-1.0: the API is
 settling rather than settled — expect breaking changes in minor releases until
-1.0. Current series documented here: **0.3**.
+1.0. Current series documented here: **0.4**.
 
 MSRV: **Rust 1.96+**.
 
