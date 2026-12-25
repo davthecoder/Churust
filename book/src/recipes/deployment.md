@@ -55,7 +55,7 @@ forwarded client IP header instead of the proxy’s address — use
 ## Containers
 
 ```dockerfile
-FROM rust:1.96 as build
+FROM rust:1.101 as build
 WORKDIR /app
 COPY . .
 RUN cargo build --release -p my-api

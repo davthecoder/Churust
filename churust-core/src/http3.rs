@@ -351,6 +351,13 @@ async fn accept_loop(app: App, endpoint: quinn::Endpoint) {
         .then(|| std::time::Duration::from_millis(app.config().tls_handshake_timeout_ms));
 
     while let Some(incoming) = endpoint.accept().await {
+        // A source address is free to forge. Until the peer has echoed a token
+        // back from it, it gets a Retry and holds neither budget below.
+        if !incoming.remote_address_validated() {
+            // Cannot fail: an unvalidated address has not been retried yet.
+            let _ = incoming.retry();
+            continue;
+        }
         let app = app.clone();
         // Taken before accepting, so excess load waits in QUIC's own queue
         // rather than as memory in this process. Held for the connection's

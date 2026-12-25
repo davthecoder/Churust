@@ -317,3 +317,11 @@ mod revocation {
         assert_ne!(res.text(), "bye", "the handler's answer must not stand");
     }
 }
+
+/// Anyone can sign with an empty key, so a store holding one authenticates
+/// whatever a visitor writes.
+#[test]
+#[should_panic(expected = "signing key")]
+fn an_empty_signing_key_is_refused() {
+    let _ = Sessions::cookie("");
+}

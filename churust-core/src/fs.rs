@@ -205,9 +205,12 @@ impl StaticFiles {
                     // would resolve one level too high. Redirect rather than
                     // render, so there is a single canonical URL per directory.
                     if !call.path().ends_with('/') {
+                        // One leading slash and no backslash: a browser reads
+                        // `//host` and `/\\host` as another site.
+                        let dir = call.path().trim_start_matches('/').replace('\\', "%5C");
                         let target = match call.uri().query() {
-                            Some(q) if !q.is_empty() => format!("{}/?{}", call.path(), q),
-                            _ => format!("{}/", call.path()),
+                            Some(q) if !q.is_empty() => format!("/{dir}/?{q}"),
+                            _ => format!("/{dir}/"),
                         };
                         return Ok(Response::new(http::StatusCode::PERMANENT_REDIRECT)
                             .with_header(

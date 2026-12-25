@@ -27,7 +27,7 @@ something is missing now, make the case in a discussion first.
 
 ## Getting set up
 
-You need Rust **1.96 or newer** — that's the MSRV, and CI pins exactly 1.96.0.
+You need Rust **1.101 or newer** — that's the MSRV, and CI pins exactly 1.101.0.
 
 ```sh
 git clone https://github.com/davthecoder/Churust.git

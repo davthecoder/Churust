@@ -629,6 +629,10 @@ struct ConnActivity {
     /// The `keep_alive_ms == 0` close needs exactly that distinction, and it is
     /// the fast request that would get it wrong.
     served: std::sync::atomic::AtomicBool,
+    /// Body chunks handed to hyper and not yet released by it.
+    queued: std::sync::atomic::AtomicUsize,
+    /// Whether the last write to the socket had to wait.
+    write_pending: std::sync::atomic::AtomicBool,
     /// Fixed reference point, so activity is a cheap integer rather than a
     /// mutex around an `Instant`.
     origin: tokio::time::Instant,
@@ -765,11 +769,16 @@ impl hyper::body::Body for EngineBody {
     ) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, std::io::Error>>> {
         // Both arms are `Unpin`, so this needs no projection and no `unsafe` —
         // which the workspace forbids outright.
-        match &mut self.get_mut().inner {
+        let this = self.get_mut();
+        let polled = match &mut this.inner {
             EngineBodyInner::Full(full) => std::pin::Pin::new(full)
                 .poll_frame(cx)
                 .map(|opt| opt.map(|res| res.map_err(|never| match never {}))),
             EngineBodyInner::Stream(boxed) => std::pin::Pin::new(boxed).poll_frame(cx),
+        };
+        match &this._guard {
+            Some(guard) => polled.map(|opt| opt.map(|res| res.map(|f| guard.track(f)))),
+            None => polled,
         }
     }
 
@@ -788,13 +797,87 @@ impl hyper::body::Body for EngineBody {
     }
 }
 
+/// Frames smaller than this fit in the socket buffer or the default HTTP/2
+/// window, so they are not worth an allocation to track.
+const TRACKED_FRAME_BYTES: usize = 16 * 1024;
+
+/// A body chunk that stays counted until its last reference is dropped.
+struct Queued {
+    bytes: Bytes,
+    activity: std::sync::Arc<ConnActivity>,
+}
+
+impl AsRef<[u8]> for Queued {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.activity.touch();
+        self.activity
+            .queued
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl InFlight {
+    /// HTTP/2 takes a body from us long before the peer's window lets it leave,
+    /// and nothing at the socket shows that it is waiting.
+    fn track(&self, frame: Frame<Bytes>) -> Frame<Bytes> {
+        match frame.into_data() {
+            Ok(bytes) if bytes.len() >= TRACKED_FRAME_BYTES => {
+                self.0
+                    .queued
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Frame::data(Bytes::from_owner(Queued {
+                    bytes,
+                    activity: self.0.clone(),
+                }))
+            }
+            Ok(bytes) => Frame::data(bytes),
+            Err(other) => other,
+        }
+    }
+}
+
 impl ConnActivity {
+    /// Record that something happened just now.
+    fn touch(&self) {
+        self.last_ms.store(
+            self.origin.elapsed().as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Whether a response is still on its way out after its handler finished.
+    ///
+    /// A pending socket write is bounded by `write_timeout_ms` in [`WriteStall`].
+    /// Data queued behind an HTTP/2 window has no write pending, so the same
+    /// limit is applied here to the time since anything last moved.
+    fn sending(&self, stall_ms: u64) -> bool {
+        if self
+            .write_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        if self.queued.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let last = self.last_ms.load(std::sync::atomic::Ordering::Relaxed);
+        stall_ms == 0 || (self.origin.elapsed().as_millis() as u64).saturating_sub(last) < stall_ms
+    }
+
     fn new(notify_on_finish: bool) -> Self {
         Self {
             notify_on_finish,
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             last_ms: std::sync::atomic::AtomicU64::new(0),
             served: std::sync::atomic::AtomicBool::new(false),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            write_pending: std::sync::atomic::AtomicBool::new(false),
             origin: tokio::time::Instant::now(),
             request_finished: tokio::sync::Notify::new(),
         }
@@ -827,8 +910,8 @@ impl ConnActivity {
 
     /// `None` if the connection has been idle for at least `keep_alive_ms`,
     /// otherwise how much longer to wait before asking again.
-    fn idle_for(&self, keep_alive_ms: u64) -> Option<std::time::Duration> {
-        if self.in_flight.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+    fn idle_for(&self, keep_alive_ms: u64, stall_ms: u64) -> Option<std::time::Duration> {
+        if self.busy() || self.sending(stall_ms) {
             // Busy. Check again a full period from now rather than computing a
             // deadline against a request that has not finished.
             return Some(std::time::Duration::from_millis(keep_alive_ms));
@@ -991,14 +1074,27 @@ struct WriteStall<S> {
     limit: Option<std::time::Duration>,
     /// Armed while a write is pending.
     stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// Told whether a write is waiting, and when one last made progress.
+    activity: std::sync::Arc<ConnActivity>,
 }
 
+/// A write at least this large is body moving. Anything smaller may be an
+/// HTTP/2 keep-alive ping, which must not count as progress.
+const PROGRESS_WRITE_BYTES: usize = 128;
+
 impl<S> WriteStall<S> {
-    fn new(inner: S, limit_ms: u64) -> Self {
+    fn new(inner: S, limit_ms: u64, activity: std::sync::Arc<ConnActivity>) -> Self {
         Self {
             inner,
             limit: (limit_ms > 0).then(|| std::time::Duration::from_millis(limit_ms)),
             stalled: None,
+            activity,
+        }
+    }
+
+    fn wrote(&self, polled: &std::task::Poll<std::io::Result<usize>>) {
+        if matches!(polled, std::task::Poll::Ready(Ok(n)) if *n >= PROGRESS_WRITE_BYTES) {
+            self.activity.touch();
         }
     }
 
@@ -1007,6 +1103,9 @@ impl<S> WriteStall<S> {
         cx: &mut std::task::Context<'_>,
         polled: std::task::Poll<std::io::Result<T>>,
     ) -> std::task::Poll<std::io::Result<T>> {
+        self.activity
+            .write_pending
+            .store(polled.is_pending(), std::sync::atomic::Ordering::Relaxed);
         let Some(limit) = self.limit else {
             return polled;
         };
@@ -1043,6 +1142,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<S> {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.wrote(&polled);
         self.bound(cx, polled)
     }
 
@@ -1068,6 +1168,7 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<S> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.wrote(&polled);
         self.bound(cx, polled)
     }
 
@@ -1659,6 +1760,12 @@ where
         ));
     }
     refuse_tls_without_the_feature(&app)?;
+    // Each listener loads the certificate again inside its own task, where an
+    // error would not be seen until shutdown.
+    #[cfg(feature = "tls")]
+    if let Some(t) = &app.config().tls {
+        acceptor_from_pem(&t.cert, &t.key)?;
+    }
 
     // Bind everything first, so a failure is reported *before* any address
     // starts serving. Binding inside the spawned tasks meant a failure was not
@@ -1912,13 +2019,14 @@ async fn serve_stream<S>(
     // Taken as the raw stream rather than as an already-wrapped `TokioIo` so
     // the preface sniffing can be watched underneath it — see `Sniffing`.
     let negotiated = std::sync::Arc::new(Negotiated::default());
-    let stream = WriteStall::new(stream, cfg.write_timeout_ms);
-    let io = TokioIo::new(Sniffing::new(stream, negotiated.clone()));
-
     // The idle watchdog needs to know when this connection last did anything.
     // hyper exposes no per-request hook, but the service *is* the per-request
     // hook: every request on this connection passes through the closure below.
+    // The socket wrapper shares it, to say when a response is still going out.
     let activity = std::sync::Arc::new(ConnActivity::new(cfg.keep_alive_ms == 0));
+    let stream = WriteStall::new(stream, cfg.write_timeout_ms, activity.clone());
+    let io = TokioIo::new(Sniffing::new(stream, negotiated.clone()));
+
     // Subscribe before the token is moved into the guard: the connection loop
     // watches the shutdown signal, the guard owns the drain's release side.
     let mut signal = token.signal.clone();
@@ -2139,7 +2247,7 @@ async fn serve_stream<S>(
                 }
                 // The linger elapsed on an idle connection: drop it.
                 _ = linger.as_mut(), if lingering => {
-                    if !activity.busy() {
+                    if !activity.busy() && !activity.sending(cfg.write_timeout_ms) {
                         break;
                     }
                     // A request arrived between arming this and now — rare.
@@ -2229,7 +2337,7 @@ async fn serve_stream<S>(
                     }
                 }
                 _ = idle.as_mut(), if idle_enabled && !winding_down => {
-                    match activity.idle_for(cfg.keep_alive_ms) {
+                    match activity.idle_for(cfg.keep_alive_ms, cfg.write_timeout_ms) {
                         // Nothing in flight and nothing recent: close it.
                         None => {
                             winding_down = true;

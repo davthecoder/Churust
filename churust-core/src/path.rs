@@ -183,7 +183,17 @@ fn unescape_unreserved(segment: &str) -> Cow<'_, str> {
             .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u8::from_str_radix(hex, 16).ok())
             .filter(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b));
-        match byte {
+        // Decoding a hex digit just after a stray `%` would spell a new escape,
+        // which the next reading of the path would decode again.
+        let completes_stray = |b: u8| {
+            b.is_ascii_hexdigit()
+                && match out.as_bytes() {
+                    [.., b'%'] => true,
+                    [.., b'%', d] => d.is_ascii_hexdigit(),
+                    _ => false,
+                }
+        };
+        match byte.filter(|&b| !completes_stray(b)) {
             Some(b) => {
                 out.push(char::from(b));
                 rest = &rest[3..];
@@ -268,5 +278,13 @@ mod tests {
         // because it differs between the router and StaticFiles.
         assert_eq!(decode_path_segment("a%2Fb").unwrap(), "a/b");
         assert_eq!(decode_path_segment("a%5Cb").unwrap(), "a\\b");
+    }
+
+    #[test]
+    fn a_stray_percent_cannot_combine_into_a_new_escape() {
+        for path in ["//9%%3332", "/%%33", "/%3%33", "/%%2541", "/%%33%32"] {
+            let once = canonical_path(path).unwrap_or_else(|| path.to_string());
+            assert_eq!(canonical_path(&once), None, "{path} -> {once}");
+        }
     }
 }

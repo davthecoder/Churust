@@ -22,9 +22,9 @@ codegen-units = 1
 [workspace.package]
 # Every Churust crate releases in lockstep on this single version.
 # Bump via `cargo release <level>` — never edit the crate manifests by hand.
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
-rust-version = "1.96"
+rust-version = "1.101"
 license = "MIT"
 authors = ["David Cruz Anaya <david.cruz@davthecoder.com>"]
 keywords = ["web", "framework", "http", "ktor", "async"]
@@ -53,19 +53,19 @@ unsafe_code = "forbid"
 socket2 = { version = "0.6", features = ["all"] }
 # Internal crates. `version` is what gets published; `path` is what builds
 # locally. cargo-release rewrites these in step with workspace.package.version.
-churust = { path = "churust", version = "0.4.0" }
-churust-core = { path = "churust-core", version = "0.4.0" }
-churust-macros = { path = "churust-macros", version = "0.4.0" }
-churust-json = { path = "churust-json", version = "0.4.0" }
-churust-logging = { path = "churust-logging", version = "0.4.0" }
-churust-cors = { path = "churust-cors", version = "0.4.0" }
-churust-auth = { path = "churust-auth", version = "0.4.0" }
-churust-ratelimit = { path = "churust-ratelimit", version = "0.4.0" }
-churust-compression = { path = "churust-compression", version = "0.4.0" }
-churust-templates = { path = "churust-templates", version = "0.4.0" }
-churust-redis = { path = "churust-redis", version = "0.4.0" }
-churust-client = { path = "churust-client", version = "0.4.0" }
-churust-openapi = { path = "churust-openapi", version = "0.4.0" }
+churust = { path = "churust", version = "0.4.1" }
+churust-core = { path = "churust-core", version = "0.4.1" }
+churust-macros = { path = "churust-macros", version = "0.4.1" }
+churust-json = { path = "churust-json", version = "0.4.1" }
+churust-logging = { path = "churust-logging", version = "0.4.1" }
+churust-cors = { path = "churust-cors", version = "0.4.1" }
+churust-auth = { path = "churust-auth", version = "0.4.1" }
+churust-ratelimit = { path = "churust-ratelimit", version = "0.4.1" }
+churust-compression = { path = "churust-compression", version = "0.4.1" }
+churust-templates = { path = "churust-templates", version = "0.4.1" }
+churust-redis = { path = "churust-redis", version = "0.4.1" }
+churust-client = { path = "churust-client", version = "0.4.1" }
+churust-openapi = { path = "churust-openapi", version = "0.4.1" }
 
 # Only the features Churust actually uses, audited against every `tokio::` path
 # in the workspace: rt-multi-thread (the `main` macro, `Runtime`), net
@@ -110,7 +110,8 @@ http-body = "1"
 tower-service = "0.3"
 tower-layer = "0.3"
 http = "1"
-bytes = "1"
+# 1.9 for `Bytes::from_owner`.
+bytes = "1.9"
 futures-util = "0.3"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }

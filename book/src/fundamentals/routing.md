@@ -68,6 +68,11 @@ with a satisfied guard wins; ambiguity is refused rather than guessed.
 Silent collapsing can make prefix-based auth checks bypassable and cache
 identity ambiguous — prefer `strict` or explicit redirects.
 
+The slash rule works one way only. A route registered **with** a trailing slash
+(`/admin/`) also answers without it, under every policy, so a middleware testing
+`path().starts_with("/admin/")` does not see `/admin`. Protect such a route with
+`intercept` on its group, or test for both spellings.
+
 Configure via `churust.toml` (`path_policy`) or the builder DSL. See
 [Configuration keys](../reference/config.md).
 

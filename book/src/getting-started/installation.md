@@ -79,7 +79,7 @@ timers, and `select!`. If you need a tokio feature Churust does not enable, add
 
 ## MSRV
 
-Churust requires **Rust 1.96+**. CI pins that toolchain.
+Churust requires **Rust 1.101+**. CI pins that toolchain.
 
 ## API reference
 

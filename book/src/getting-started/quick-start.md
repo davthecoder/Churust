@@ -4,7 +4,7 @@ Get a Churust server running in a few minutes.
 
 ## Prerequisites
 
-- Rust **1.96+** (`rustc --version`)
+- Rust **1.101+** (`rustc --version`)
 - A terminal and `cargo`
 
 ## 1. Create a project

@@ -10,7 +10,7 @@ Contributions are welcome. Read the full guide first:
 - **Tests come first**  
 - Anything optional is **feature-gated** so default builds never change  
 - Warnings are **errors** in CI  
-- MSRV is **1.96**  
+- MSRV is **1.101**  
 
 ## Before you open a PR
 

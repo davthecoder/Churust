@@ -1113,3 +1113,35 @@ async fn a_refusal_before_dispatch_over_h3_carries_the_security_headers() {
         Some("max-age=31536000")
     );
 }
+
+/// A spoofed source address must not be able to occupy a handshake slot, so an
+/// unvalidated Initial is answered with a Retry rather than a handshake.
+#[tokio::test]
+async fn an_unvalidated_address_is_sent_a_retry() {
+    let cert = self_signed();
+    let server = serve(app(), &cert).await;
+
+    // Capture a genuine Initial on a socket that never answers, then replay it.
+    let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink.local_addr().unwrap();
+    let attempt = tokio::spawn({
+        let cert = Cert {
+            chain: cert.chain.clone(),
+            key: cert.key.clone_key(),
+        };
+        async move { connect_only(sink_addr, &cert).await }
+    });
+    let mut initial = [0u8; 2048];
+    let n = sink.recv(&mut initial).await.unwrap();
+    attempt.abort();
+
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    probe.send_to(&initial[..n], server).await.unwrap();
+    let mut reply = [0u8; 2048];
+    tokio::time::timeout(std::time::Duration::from_secs(5), probe.recv(&mut reply))
+        .await
+        .expect("a reply")
+        .unwrap();
+    // Long header, fixed bit, packet type 0b11: Retry in QUIC version 1.
+    assert_eq!(reply[0] & 0xF0, 0xF0, "first byte {:#04x}", reply[0]);
+}

@@ -10,7 +10,7 @@ Simple, secure, robust, and easy to learn.
 [![crates.io](https://img.shields.io/crates/v/churust.svg)](https://crates.io/crates/churust)
 [![docs.rs](https://docs.rs/churust/badge.svg)](https://docs.rs/churust)
 [![CI](https://github.com/davthecoder/Churust/actions/workflows/ci.yml/badge.svg)](https://github.com/davthecoder/Churust/actions/workflows/ci.yml)
-![MSRV 1.96](https://img.shields.io/badge/rust-1.96%2B-blue.svg)
+![MSRV 1.101](https://img.shields.io/badge/rust-1.101%2B-blue.svg)
 
 </div>
 
@@ -77,7 +77,7 @@ Published on [crates.io](https://crates.io/crates/churust). Pre-1.0: the API is
 settling rather than settled — expect breaking changes in minor releases until
 1.0. Current series documented here: **0.4**.
 
-MSRV: **Rust 1.96+**.
+MSRV: **Rust 1.101+**.
 
 ## Next step
 

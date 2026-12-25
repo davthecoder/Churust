@@ -837,7 +837,15 @@ impl Field<'_> {
 
 /// Read a quoted parameter such as `name="x"` out of a header value.
 fn param_of(value: &str, key: &str) -> Option<String> {
-    for param in value.split(';') {
+    // A `;` inside a quoted string is part of the value.
+    let (mut quoted, mut escaped) = (false, false);
+    let params = value.split(|c| {
+        let ends = c == ';' && !quoted;
+        quoted ^= c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    for param in params {
         // The first segment is the disposition type ("form-data") and carries
         // no '='. Skipping is required — bailing out here would mean no part
         // ever parsed a name.
@@ -893,5 +901,17 @@ mod tests {
         );
         assert_eq!(boundary_of("application/json"), None);
         assert_eq!(boundary_of("multipart/form-data"), None);
+    }
+
+    #[test]
+    fn a_semicolon_inside_quotes_does_not_end_a_parameter() {
+        let header = r#"form-data; name="a;b"; filename="shell.php;.jpg""#;
+        assert_eq!(param_of(header, "name").as_deref(), Some("a;b"));
+        assert_eq!(
+            param_of(header, "filename").as_deref(),
+            Some("shell.php;.jpg")
+        );
+        let escaped = r#"form-data; filename="a\";b.txt"; name=plain"#;
+        assert_eq!(param_of(escaped, "name").as_deref(), Some("plain"));
     }
 }

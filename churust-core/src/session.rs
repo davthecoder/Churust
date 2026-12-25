@@ -225,11 +225,15 @@ const EXPIRY_KEY: &str = "__churust_exp";
 
 impl CookieStore {
     /// Build a store from a signing key.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an empty key: anyone can sign with it, so it would accept
+    /// whatever session a visitor wrote.
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
-        Self {
-            key: key.into(),
-            max_age: None,
-        }
+        let key = key.into();
+        assert!(!key.is_empty(), "the session signing key is empty");
+        Self { key, max_age: None }
     }
 
     /// Sign an expiry `secs` in the future into every cookie this store issues.

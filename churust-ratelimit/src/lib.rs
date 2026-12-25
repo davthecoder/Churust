@@ -133,10 +133,12 @@ impl Table {
     /// unbounded growth, is the more direct denial of service.
     fn prune(&mut self, now: Instant, max_keys: usize) {
         self.tat.retain(|_, tat| *tat > now);
-        if self.tat.len() < max_keys {
+        // Always back down to the target: stopping just under the cap would
+        // repeat this whole walk on every new key.
+        let target = max_keys * 9 / 10;
+        if self.tat.len() <= target {
             return;
         }
-        let target = max_keys * 9 / 10;
         let mut by_expiry: Vec<(u64, Instant)> = self.tat.iter().map(|(k, v)| (*k, *v)).collect();
         by_expiry.sort_by_key(|(_, tat)| *tat);
         for (key, _) in by_expiry.into_iter().take(self.tat.len() - target) {
@@ -252,9 +254,15 @@ impl RateLimit {
     /// ```
     /// use churust_ratelimit::RateLimit;
     ///
-    /// // Per API key, falling back to no limit for unauthenticated callers.
-    /// let limiter = RateLimit::per_minute(60)
-    ///     .by(|call| call.header("x-api-key").map(str::to_owned));
+    /// // Per API key you recognise, and per address for everyone else. Keying on
+    /// // an unchecked header would give each invented value its own budget, and
+    /// // returning `None` without one would not limit that caller at all.
+    /// let limiter = RateLimit::per_minute(60).by(|call| {
+    ///     match call.header("x-api-key") {
+    ///         Some(key) if key == "a-key-you-issued" => Some(format!("key:{key}")),
+    ///         _ => call.peer_addr().map(|a| format!("ip:{}", a.ip())),
+    ///     }
+    /// });
     /// ```
     pub fn by<F>(mut self, f: F) -> Self
     where
@@ -549,5 +557,17 @@ mod tests {
     #[should_panic(expected = "greater than zero")]
     fn a_zero_period_is_a_configuration_error() {
         let _ = RateLimit::per(1, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_prune_leaves_room_rather_than_running_again_at_once() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        for key in 0..99 {
+            table.tat.insert(key, now + Duration::from_secs(60));
+        }
+        table.tat.insert(99, now - Duration::from_secs(1));
+        table.prune(now, 100);
+        assert!(table.tat.len() <= 90, "{} keys left", table.tat.len());
     }
 }

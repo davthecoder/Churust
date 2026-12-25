@@ -461,10 +461,7 @@ where
     async fn handle(&self, mut call: Call, next: Next) -> Response {
         Challenges::offer(&mut call, HeaderValue::from_static("Bearer"));
         if let Some(raw) = call.header("authorization") {
-            if let Some(token) = raw
-                .strip_prefix("Bearer ")
-                .or_else(|| raw.strip_prefix("bearer "))
-            {
+            if let Some(token) = credentials(raw, "bearer") {
                 if let Some(principal) = (self.verify)(token.trim().to_string()).await {
                     call.insert(principal);
                 }
@@ -597,11 +594,16 @@ where
     }
 }
 
+/// What follows `scheme` in an `Authorization` value. Scheme names are
+/// case-insensitive (RFC 9110 §11.1).
+fn credentials<'a>(header: &'a str, scheme: &str) -> Option<&'a str> {
+    let (name, rest) = header.split_once(' ')?;
+    name.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
 fn decode_basic(header: &str) -> Option<(String, String)> {
     use base64::Engine;
-    let b64 = header
-        .strip_prefix("Basic ")
-        .or_else(|| header.strip_prefix("basic "))?;
+    let b64 = credentials(header, "basic")?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .ok()?;
@@ -775,11 +777,9 @@ where
     C: serde::de::DeserializeOwned + Clone + Send + Sync + 'static,
 {
     async fn handle(&self, mut call: Call, next: Next) -> Response {
+        Challenges::offer(&mut call, HeaderValue::from_static("Bearer"));
         if let Some(raw) = call.header("authorization") {
-            if let Some(token) = raw
-                .strip_prefix("Bearer ")
-                .or_else(|| raw.strip_prefix("bearer "))
-            {
+            if let Some(token) = credentials(raw, "bearer") {
                 if let Ok(data) =
                     jsonwebtoken::decode::<C>(token.trim(), &self.key, &self.validation)
                 {

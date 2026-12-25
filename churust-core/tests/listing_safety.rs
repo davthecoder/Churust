@@ -256,3 +256,34 @@ async fn a_single_capture_route_still_works() {
     assert_eq!(res.text(), "BBB");
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
+
+/// A mount whose first segment is a parameter puts the client's own text at the
+/// front of `Location`, where `/\\host` and `//host` leave the site.
+#[tokio::test]
+async fn the_directory_redirect_cannot_leave_the_site() {
+    let root = tree("open-redirect");
+    for (policy, uri) in [
+        (churust_core::PathPolicy::Strict, "/\\evil.example/sub"),
+        (churust_core::PathPolicy::Collapse, "//evil.example/sub"),
+    ] {
+        let dir = root.clone();
+        let app = Churust::server()
+            .path_policy(policy)
+            .routing(move |r| {
+                r.get(
+                    "/{tenant}/{path...}",
+                    StaticFiles::dir(dir.clone())
+                        .list_directories(true)
+                        .handler(),
+                );
+            })
+            .build();
+        let res = TestClient::new(app).get(uri).send().await;
+        let location = res.header("location").expect("a redirect");
+        assert!(
+            location.starts_with('/') && !location[1..].starts_with(['/', '\\']),
+            "{uri} redirected to {location}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+}

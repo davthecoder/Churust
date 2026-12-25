@@ -13,6 +13,53 @@ whole set.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
+### Security
+
+- **The directory-listing redirect could send a visitor to another site.** On a
+  route whose first segment is a parameter, `/\evil.example/sub` was echoed into
+  `Location`. The target now has one leading slash and escaped backslashes.
+
+- **An empty session signing key was accepted**, so anyone could sign a session.
+
+  **Breaking:** `CookieStore::new` and `Sessions::cookie` now panic on it.
+
+- **HTTP/3 did not validate client addresses.** Spoofed packets could hold every
+  handshake slot. An unvalidated peer is now sent a Retry, which costs a new
+  connection one extra round trip.
+
+- **A multipart `filename` was cut at a `;` inside its quotes**, so
+  `shell.php;.jpg` reached the handler as `shell.php`.
+
+- **The client printed credentials in `Debug` output.** `Authorization`,
+  `Cookie` and `Proxy-Authorization` values are now marked sensitive.
+
+### Changed
+
+- **Breaking:** the minimum Rust version is now 1.101.
+
+### Fixed
+
+- A stray `%` could make the canonical form of a path decode a second time.
+
+- The client failed on a `HEAD` or `304` carrying `Content-Encoding`, kept only
+  the first member of a multi-member gzip body, and requested a `//host/path`
+  redirect from the old origin.
+
+- A JWT install did not offer `Bearer` in the `401`, and `Bearer` and `Basic`
+  were not matched in any case.
+
+- A rate limiter near `max_keys` walked its whole table for every new key.
+
+- **A slow download could be cut off**, by a graceful shutdown after 250 ms or
+  by the idle watchdog after `keep_alive_ms`. A response still being sent now
+  counts as activity. An HTTP/2 peer that stops reading is dropped once
+  `write_timeout_ms` passes without progress.
+
+- **`serve_many` started with an unreadable certificate or key** and reported it
+  only at shutdown. It now fails at once.
+
 ## [0.4.0] - 2026-12-25
 
 ### Changed
@@ -1621,7 +1668,8 @@ First public release.
   panicking handler returns 500 rather than killing the server), and no version
   banner.
 
-[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/davthecoder/Churust/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/davthecoder/Churust/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/davthecoder/Churust/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/davthecoder/Churust/compare/v0.3.1...v0.3.2

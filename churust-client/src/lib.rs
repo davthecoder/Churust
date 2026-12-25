@@ -50,7 +50,7 @@
 #![deny(missing_docs)]
 
 use bytes::Bytes;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use http::header::{
     HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_TYPE, COOKIE, LOCATION, PROXY_AUTHORIZATION, TRANSFER_ENCODING, USER_AGENT,
@@ -230,8 +230,9 @@ impl Client {
     pub fn default_header(mut self, name: &str, value: &str) -> Result<Self, ClientError> {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|e| ClientError::Request(e.to_string()))?;
-        let value =
+        let mut value =
             HeaderValue::from_str(value).map_err(|e| ClientError::Request(e.to_string()))?;
+        value.set_sensitive(is_credential(&name));
         self.default_headers.insert(name, value);
         Ok(self)
     }
@@ -280,6 +281,11 @@ impl Client {
     }
 }
 
+/// Headers whose values are kept out of `Debug` output.
+fn is_credential(name: &HeaderName) -> bool {
+    [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION].contains(name)
+}
+
 /// A request under construction. Finish it with [`send`](RequestBuilder::send).
 #[derive(Debug)]
 pub struct RequestBuilder {
@@ -301,7 +307,8 @@ impl RequestBuilder {
             HeaderName::from_bytes(name.as_bytes()),
             HeaderValue::from_str(value),
         ) {
-            (Ok(name), Ok(value)) => {
+            (Ok(name), Ok(mut value)) => {
+                value.set_sensitive(is_credential(&name));
                 self.headers.insert(name, value);
             }
             _ => self.fail(ClientError::Request(format!("invalid header {name}"))),
@@ -591,6 +598,10 @@ fn maybe_decompress(
     body: Bytes,
     max_bytes: usize,
 ) -> Result<Bytes, ClientError> {
+    // A `HEAD` or `304` response names the coding of a body it does not carry.
+    if body.is_empty() {
+        return Ok(body);
+    }
     let Some(raw) = headers.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()) else {
         return Ok(body);
     };
@@ -603,7 +614,7 @@ fn maybe_decompress(
         .trim()
         .to_ascii_lowercase();
     let decoded = match coding.as_str() {
-        "gzip" | "x-gzip" => inflate_limited(GzDecoder::new(body.as_ref()), max_bytes)?,
+        "gzip" | "x-gzip" => inflate_limited(MultiGzDecoder::new(body.as_ref()), max_bytes)?,
         // RFC 9110 §8.4.1.2: "deflate" is the zlib wrapper (RFC 1950), not raw
         // DEFLATE. ZlibDecoder matches that; a peer that sends raw DEFLATE is
         // non-conformant and fails here rather than silently corrupting data.
@@ -732,7 +743,10 @@ fn resolve(current: &Uri, location: &str) -> Result<Uri, ClientError> {
         .ok_or_else(|| ClientError::Url("cannot resolve a relative redirect".into()))?;
     let scheme = current.scheme_str().unwrap_or("http");
 
-    let joined = if location.starts_with('/') {
+    let joined = if location.starts_with("//") {
+        // Another host, and the cross-origin header stripping has to see it.
+        format!("{scheme}:{location}")
+    } else if location.starts_with('/') {
         format!("{scheme}://{authority}{location}")
     } else if location.starts_with('?') {
         // RFC 3986 §5.3: a reference that is only a query replaces the query
@@ -990,5 +1004,48 @@ mod tests {
             }
             other => panic!("expected a transport error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn credentials_do_not_appear_in_debug_output() {
+        let client = Client::new()
+            .default_header("cookie", "s3cret-cookie")
+            .unwrap();
+        let request = client
+            .get("http://example.com")
+            .bearer("s3cret-token")
+            .header("proxy-authorization", "s3cret-proxy");
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+
+    #[test]
+    fn an_empty_encoded_body_is_not_inflated() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let body = maybe_decompress(&mut headers, Bytes::new(), 1024).unwrap();
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn every_gzip_member_is_inflated() {
+        use std::io::Write as _;
+        let member = |text: &str| {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(text.as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        let body = [member("first,"), member("second")].concat();
+        let out = maybe_decompress(&mut headers, body.into(), 1024).unwrap();
+        assert_eq!(&out[..], b"first,second");
+    }
+
+    #[test]
+    fn a_protocol_relative_location_names_another_host() {
+        let current: Uri = "https://a.example/x?sig=1".parse().unwrap();
+        let next = resolve(&current, "//b.example/y").unwrap();
+        assert_eq!(next.to_string(), "https://b.example/y");
     }
 }

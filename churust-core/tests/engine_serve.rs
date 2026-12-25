@@ -45,3 +45,19 @@ async fn serves_real_http_and_shuts_down() {
     let _ = tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn serve_many_reports_a_bad_certificate_at_startup() {
+    let app = Churust::server()
+        .tls("/nonexistent-cert", "/nonexistent-key")
+        .build();
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(2),
+        churust_core::engine::serve_many(app, vec![addr, addr], std::future::pending()),
+    )
+    .await
+    .expect("serve_many started without a certificate");
+    assert!(outcome.is_err());
+}
