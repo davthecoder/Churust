@@ -70,7 +70,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust = { version = "0.2", features = ["full"] }
+//! churust = { version = "0.5", features = ["full"] }
 //! ```
 //!
 //! No separate `tokio` entry is needed: the runtime is re-exported as

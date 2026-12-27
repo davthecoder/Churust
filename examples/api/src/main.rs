@@ -1,4 +1,4 @@
-//! # API — a JSON service with all four plugins
+//! # API — a JSON service with four plugins
 //!
 //! Shows `install(plugin)` composition, JSON request and response bodies, and
 //! authentication enforced by the type system: a handler that asks for
@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust = { version = "0.2", features = ["full"] }   # json, logging, cors, auth
+//! churust = { version = "0.5", features = ["full"] }   # includes json, logging, cors, auth
 //! serde   = { version = "1", features = ["derive"] }
 //! ```
 //!

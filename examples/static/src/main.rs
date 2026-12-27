@@ -29,7 +29,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust      = { version = "0.2", features = ["fs"] }
+//! churust      = { version = "0.5", features = ["fs"] }
 //! bytes        = "1"
 //! futures-util = "0.3"
 //! ```
