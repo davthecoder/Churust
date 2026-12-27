@@ -303,8 +303,13 @@ impl StaticFiles {
             Some(raw) => parse_range(raw, len),
             None => RangeSpec::Absent,
         };
-        if let Some(if_range) = call.header("if-range") {
-            if !if_range_matches(if_range, etag.as_deref(), last_modified.as_deref()) {
+        // Read the raw value: an entity tag may hold bytes `header` cannot
+        // return, and a validator that cannot be read has not matched.
+        if let Some(if_range) = call.headers().get("if-range") {
+            if !if_range
+                .to_str()
+                .is_ok_and(|v| if_range_matches(v, etag.as_deref(), last_modified.as_deref()))
+            {
                 spec = RangeSpec::Absent;
             }
         }

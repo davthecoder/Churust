@@ -118,7 +118,7 @@ fn a_tls_client_completes_its_handshake() {
         // explicitly rather than turning verification off, so this still
         // exercises a real chain check.
         let pem = std::fs::read(dir.join("cert.pem")).unwrap();
-        for cert in rustls_pemfile::certs(&mut pem.as_slice()) {
+        for cert in <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(&pem) {
             roots.add(cert.unwrap()).unwrap();
         }
         let cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(

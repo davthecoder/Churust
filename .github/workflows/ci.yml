@@ -88,6 +88,16 @@ jobs:
           python3 .github/scripts/check-release-list.py
           bash .github/scripts/test-lab-core.sh
 
+      # Readers copy these lines, so they must name the release they ship with.
+      - name: Documented versions are current
+        run: |
+          bash .github/scripts/test-doc-versions.sh
+          python3 .github/scripts/check-doc-versions.py .
+
+      # The soak run itself is made by hand; the rule that judges it is code.
+      - name: Soak verdict rules
+        run: PYTHONDONTWRITEBYTECODE=1 python3 benchmarks/soak/test_verdict.py
+
       - name: Build examples
         run: cargo build --locked -p hello -p api
 
@@ -103,3 +113,22 @@ jobs:
         run: cargo doc --locked --workspace --all-features --no-deps
         env:
           RUSTDOCFLAGS: "-D warnings"
+
+  h2spec:
+    name: HTTP/2 conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.101.0"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: h2spec
+        run: |
+          python3 .github/scripts/test_h2spec_report.py
+          bash .github/scripts/h2spec.sh

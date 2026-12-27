@@ -1,0 +1,12 @@
+# h2spec cases that fail for reasons outside Churust. A server built from hyper
+# and hyper-util alone fails them too. `flaky` marks a case that depends on timing and may also pass.
+# Format: <package> :: <description>  # [flaky] <upstream link>
+
+# hyper-util picks the protocol from the first bytes, so a broken preface is
+# answered as HTTP/1: `400` and close. h2spec cannot read that as a frame.
+http2/3.5 :: Sends invalid connection preface  # https://github.com/hyperium/hyper-util/blob/master/src/server/conn/auto/mod.rs
+
+# The server closes on the client's GOAWAY with h2spec's PING still unread, so
+# the kernel may answer with a reset instead of a close.
+generic/3.8 :: Sends a GOAWAY frame  # flaky https://github.com/summerwind/h2spec/issues/92
+http2/7 :: Sends a GOAWAY frame with unknown error code  # flaky https://github.com/summerwind/h2spec/issues/92

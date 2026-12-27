@@ -36,7 +36,10 @@ in the release PR — CI checks what it can.
   release workflow pulls the section matching the tag's version into the GitHub
   release, so an entry still sitting under `Unreleased` produces a release with
   no notes.
-- Update the version in `README.md`'s install snippets.
+- Update the documented versions in `README.md`, `book/`, `examples/` and the
+  crate docs. `.github/scripts/check-doc-versions.py` lists what is left.
+- New or changed public API appears in an example, either an existing one or a
+  new one.
 
 **2. Merge the PR.**
 

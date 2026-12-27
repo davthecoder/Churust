@@ -657,6 +657,8 @@ impl MultipartStream {
             }
         };
 
+        self.refuse_delimiter_before(split + 4).await?;
+
         let head = self.buffer.split_to(split);
         let _ = self.buffer.split_to(4);
 
@@ -684,6 +686,30 @@ impl MultipartStream {
             Error::bad_request("multipart part is missing a Content-Disposition name")
         })?;
         Ok((name, filename, content_type))
+    }
+
+    /// Refuse a header block, ending at `end`, that a delimiter line starts
+    /// inside. The buffered parser cuts the part there and finds no header
+    /// block, and one body must get one answer.
+    async fn refuse_delimiter_before(&mut self, end: usize) -> Result<()> {
+        // A delimiter starting just before `end` must be wholly buffered to be
+        // found, however the body was split into chunks.
+        while self.buffer.len() < end + self.delimiter.len() && self.fill().await? {}
+
+        let mut from = 0;
+        while let Some(rel) = find(&self.buffer[from..], &self.delimiter) {
+            let at = from + rel;
+            if at >= end {
+                break;
+            }
+            if matches!(self.classify_at(at).await?, Tail::Part(_) | Tail::Close) {
+                return Err(Error::bad_request(
+                    "malformed multipart part: no header block",
+                ));
+            }
+            from = at + 1;
+        }
+        Ok(())
     }
 
     /// Read and discard the rest of the current part.
@@ -911,6 +937,126 @@ mod tests {
         assert_eq!(delimiter_tail(b"-", false), Tail::NeedMore);
         assert_eq!(delimiter_tail(b"", true), Tail::Content);
         assert_eq!(delimiter_tail(b"\r", true), Tail::Content);
+    }
+
+    type Fields = Option<Vec<(String, Bytes)>>;
+
+    /// What `Multipart` reads. `None` is a refusal.
+    fn buffered(body: &[u8], boundary: &str) -> Fields {
+        parse(body, boundary)
+            .ok()
+            .map(|parts| parts.into_iter().map(|p| (p.name, p.bytes)).collect())
+    }
+
+    /// What `MultipartStream` reads from a body arriving as `chunks`.
+    async fn streamed(chunks: &[&[u8]], boundary: &str) -> Fields {
+        let chunks: Vec<crate::Result<Bytes>> = chunks
+            .iter()
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let stream: crate::call::BodyStream = Box::pin(futures_util::stream::iter(chunks));
+        let mut form = MultipartStream::new(stream, boundary);
+        let mut seen = Vec::new();
+        while let Some(mut field) = form.next_field().await.ok()? {
+            let name = field.name().to_string();
+            seen.push((name, field.bytes().await.ok()?));
+        }
+        Some(seen)
+    }
+
+    /// Both parsers over one body, the streaming one fed in two chunks split at
+    /// every position.
+    fn assert_parsers_agree(body: &[u8], boundary: &str) {
+        let expected = buffered(body, boundary);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        for split in 0..=body.len() {
+            let chunks = [&body[..split], &body[split..]];
+            assert_eq!(
+                runtime.block_on(streamed(&chunks, boundary)),
+                expected,
+                "split at {split}"
+            );
+        }
+    }
+
+    // A header block that runs into a delimiter line is a part with no header
+    // block. Reading past the delimiter would give the two parsers different
+    // fields for one body.
+    #[test]
+    fn part_headers_never_swallow_a_delimiter() {
+        for body in [
+            &b"--X\r\nContent-Disposition: form-data; name=a\r\n--X--\r\n\r\nz\r\n--X--\r\n"[..],
+            b"--X\r\nContent-Disposition: form-data; name=a\r\n--X\r\n\r\nz\r\n--X--\r\n",
+            b"--X\r\nContent-Disposition: form-data; name=a\r\n\r\n--X--\r\n",
+        ] {
+            assert_parsers_agree(body, "X");
+        }
+    }
+
+    /// Bodies assembled from delimiter-shaped fragments, each streamed in chunks
+    /// cut at random places. The fuzz target can only send one chunk, so chunk
+    /// edges are covered here. The seed is fixed, so a failure reproduces.
+    #[test]
+    fn both_parsers_agree_on_random_bodies_and_chunkings() {
+        const FRAGMENTS: &[&[u8]] = &[
+            b"--X",
+            b"--",
+            b"\r\n",
+            b"\r",
+            b"\n",
+            b" ",
+            b"\t",
+            b"a",
+            b"X",
+            b"Content-Disposition: form-data; name=a",
+            b"\r\n\r\n",
+            b"\r\n--X\r\n",
+            b"\r\n--X--",
+            b"--X\r\n",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+
+        for case in 0..20_000 {
+            let mut body = b"--X\r\nContent-Disposition: form-data; name=a".to_vec();
+            for _ in 0..next(10) {
+                body.extend_from_slice(FRAGMENTS[next(FRAGMENTS.len())]);
+            }
+            let mut chunks = Vec::new();
+            let mut at = 0;
+            while at < body.len() {
+                let end = (at + 1 + next(12)).min(body.len());
+                chunks.push(&body[at..end]);
+                at = end;
+            }
+            assert_eq!(
+                runtime.block_on(streamed(&chunks, "X")),
+                buffered(&body, "X"),
+                "case {case}: {:?} as {:?}",
+                String::from_utf8_lossy(&body),
+                chunks.iter().map(|c| c.len()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn a_well_formed_body_reads_the_same_however_it_arrives() {
+        for body in [
+            &b"--X\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n--X--\r\n"[..],
+            b"--X\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n--X--\r\n",
+        ] {
+            assert_parsers_agree(body, "X");
+        }
     }
 
     #[test]

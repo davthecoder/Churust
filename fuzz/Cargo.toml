@@ -1,0 +1,55 @@
+# Fuzz targets for the request parsers. Outside the workspace, so nothing here
+# reaches a published crate. Run with `cargo +nightly fuzz run <target>`.
+[package]
+name = "churust-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+churust-core = { path = "../churust-core", features = ["fs", "multipart"] }
+churust-compression = { path = "../churust-compression" }
+http = "1"
+libfuzzer-sys = "0.4"
+tokio = { version = "1", features = ["rt"] }
+
+[workspace]
+
+[[bin]]
+name = "multipart"
+path = "fuzz_targets/multipart.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookie"
+path = "fuzz_targets/cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "range"
+path = "fuzz_targets/range.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path"
+path = "fuzz_targets/path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "accept_encoding"
+path = "fuzz_targets/accept_encoding.rs"
+test = false
+doc = false
+bench = false

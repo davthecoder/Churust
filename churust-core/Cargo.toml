@@ -61,7 +61,6 @@ tokio-rustls = { version = "0.26", optional = true, default-features = false, fe
   "tls12",
   "logging",
 ] }
-rustls-pemfile = { version = "2", optional = true }
 tokio-tungstenite = { version = "0.30", optional = true }
 # IMF-fixdate parsing and formatting for Last-Modified / If-Modified-Since.
 # Not a new tree entry: hyper already depends on httpdate, so this costs nothing
@@ -107,7 +106,7 @@ criterion = { version = "0.8", features = ["async_tokio"] }
 
 [features]
 default = []
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-pemfile"]
+tls = ["dep:rustls", "dep:tokio-rustls"]
 ws = ["dep:tokio-tungstenite"]
 # StaticFiles is the only thing that needs tokio's filesystem support, so it is
 # pulled in here rather than enabled for every build.
