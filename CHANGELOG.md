@@ -4,14 +4,33 @@ All notable changes to Churust are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-All fourteen crates — `churust`, `churust-core`, `churust-macros`,
+Thirteen crates — `churust`, `churust-core`, `churust-macros`,
 `churust-json`, `churust-logging`, `churust-cors`, `churust-auth`,
 `churust-ratelimit`, `churust-compression`, `churust-templates`,
-`churust-redis`, `churust-client`, `churust-openapi` and `churust-lab` — share
-one version and are released together, so every entry below applies to the
-whole set.
+`churust-redis`, `churust-client` and `churust-openapi` — share one version and
+are released together, so every entry below applies to the whole set.
+`churust-lab` is released with them on a `0.x` version of its own.
 
 ## [Unreleased]
+
+## [0.5.0] - 2026-12-26
+
+### Changed
+
+- **Breaking:** the `churust_core::tls` module is private. Configure TLS with
+  `AppBuilder::tls` or the `[tls]` table.
+- **Breaking:** `ws::OnUpgradeHandle` is private.
+- **Breaking:** `ws::Message` no longer converts to or from
+  `tungstenite::Message`. Convert by matching on the variants.
+- **Breaking:** `Config`, `ServerSection`, `ServerConfig`, `TlsSection`,
+  `WsLimits`, `Response`, `Part` and `RequestId` are `#[non_exhaustive]`, so they
+  cannot be built with a struct literal. Use `Default` and assign fields,
+  `Response::new`, or the new `TlsSection::new`, `WsLimits::new`, `Part::new`
+  and `RequestId::new`. A pattern that destructures one needs `..`.
+- **Breaking:** `ClientError`, `TemplateSetupError`, `ws::Message`, `Encoding`,
+  `Level`, `PathPolicy` and `Phase` are `#[non_exhaustive]`. Add a `_` arm to any
+  `match` on them.
+- `churust-lab` no longer shares the workspace version. It stays on `0.x`.
 
 ## [0.4.1] - 2026-12-25
 
@@ -1668,7 +1687,8 @@ First public release.
   panicking handler returns 500 rather than killing the server), and no version
   banner.
 
-[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/davthecoder/Churust/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/davthecoder/Churust/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/davthecoder/Churust/compare/v0.3.3...v0.4.0
 [0.3.3]: https://github.com/davthecoder/Churust/compare/v0.3.2...v0.3.3

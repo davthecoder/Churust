@@ -28,7 +28,17 @@ use std::sync::Arc;
 /// assert!(Phase::Plugins < Phase::Call);
 /// assert!(Phase::Call < Phase::Fallback);
 /// ```
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_core::Phase) {
+///     use churust_core::Phase;
+///     match e { Phase::Setup | Phase::Monitoring | Phase::Plugins | Phase::Call | Phase::Fallback => {} }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Phase {
     /// Earliest phase, for foundational setup that must wrap everything else.
     Setup,

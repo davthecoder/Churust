@@ -107,7 +107,17 @@ use tokio_util::io::{ReaderStream, StreamReader};
 const CHUNK: usize = 16 * 1024;
 
 /// A supported content coding.
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_compression::Encoding) {
+///     use churust_compression::Encoding;
+///     match e { Encoding::Brotli | Encoding::Gzip | Encoding::Deflate => {} }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Encoding {
     /// Brotli (`br`). The best ratio of the three, and universally supported by
     /// current browsers over both plaintext and TLS.
@@ -140,7 +150,17 @@ impl Encoding {
 }
 
 /// How hard the encoder works.
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_compression::Level) {
+///     use churust_compression::Level;
+///     match e { Level::Fastest | Level::Default | Level::Best => {} }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Level {
     /// Least CPU, largest output.
     Fastest,

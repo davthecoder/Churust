@@ -1,5 +1,9 @@
 //! TLS support (feature `tls`). Loads a PEM cert chain + private key and builds
 //! a `tokio_rustls::TlsAcceptor` with rustls' safe defaults.
+//!
+//! ```compile_fail
+//! use churust_core::tls::acceptor_from_pem;
+//! ```
 
 #![cfg(feature = "tls")]
 
@@ -32,7 +36,7 @@ pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
 /// rejected by rustls.
 ///
 /// Available only when the `tls` feature is enabled.
-pub fn acceptor_from_pem(cert_path: &str, key_path: &str) -> io::Result<TlsAcceptor> {
+pub(crate) fn acceptor_from_pem(cert_path: &str, key_path: &str) -> io::Result<TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
     let mut config = ServerConfig::builder_with_provider(crypto_provider())

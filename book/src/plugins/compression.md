@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.4", features = ["compression"] }
+churust = { version = "0.5", features = ["compression"] }
 ```
 
 ## Install

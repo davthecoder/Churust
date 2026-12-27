@@ -1,5 +1,8 @@
 //! HTTP/3 over QUIC (feature `http3`).
 //!
+//! Outside the semver guarantee: this module exposes `quinn` types, and may
+//! break in a minor release.
+//!
 //! HTTP/3 is a different transport, not a different framing of the same one:
 //! it runs over QUIC on UDP, so it needs its own socket and its own listener
 //! rather than an extra branch inside the TCP engine. That is why this is

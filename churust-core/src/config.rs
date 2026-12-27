@@ -25,9 +25,16 @@ use serde::Deserialize;
 /// assert_eq!(cfg.server.max_body_bytes, 1 << 20);
 /// assert!(cfg.tls.is_none());
 /// ```
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::Config { server: Default::default(), tls: None };
+/// ```
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Config {
     /// Server-level settings (`[server]` table).
     pub server: ServerSection,
@@ -39,9 +46,16 @@ pub struct Config {
 ///
 /// Every field has a default (see [`ServerSection::default`]), so a partial
 /// `[server]` table is valid.
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::ServerSection { port: 1, ..Default::default() };
+/// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct ServerSection {
     /// Bind address host (default `"127.0.0.1"`).
     pub host: String,
@@ -210,13 +224,35 @@ pub struct ServerSection {
 ///
 /// Only meaningful when the `tls` feature is enabled; otherwise the paths are
 /// ignored. Set it on a builder with [`AppBuilder::tls`](crate::AppBuilder::tls).
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::TlsSection { cert: "c".into(), key: "k".into() };
+/// ```
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct TlsSection {
     /// Path to the PEM-encoded certificate chain file.
     pub cert: String,
     /// Path to the PEM-encoded private key file.
     pub key: String,
+}
+
+impl TlsSection {
+    /// A TLS section from the paths of a PEM certificate chain and private key.
+    ///
+    /// ```
+    /// let tls = churust_core::TlsSection::new("c.pem", "k.pem");
+    /// assert_eq!((tls.cert.as_str(), tls.key.as_str()), ("c.pem", "k.pem"));
+    /// ```
+    pub fn new(cert: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            cert: cert.into(),
+            key: key.into(),
+        }
+    }
 }
 
 impl Default for ServerSection {

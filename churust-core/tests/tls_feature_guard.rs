@@ -42,6 +42,15 @@ fn assert_refused(result: std::io::Result<()>, entry_point: &str) {
         msg.contains("tls") && msg.contains("plaintext"),
         "{entry_point}'s error should say what the hazard is; got: {msg}"
     );
+    let current = format!(
+        "version = \"{}.{}\"",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR")
+    );
+    assert!(
+        msg.contains(&current),
+        "{entry_point}'s error should name the current release; got: {msg}"
+    );
 }
 
 #[test]

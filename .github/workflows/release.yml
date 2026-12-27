@@ -102,6 +102,11 @@ jobs:
         run: |
           set -euo pipefail
           pending=""
+          # Read per crate: churust-lab is not on the tag's version.
+          own_version() {
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version'
+          }
           # Dependency order, and the single source of truth for what a release
           # contains. It drifted once already: seven crates were added to the
           # workspace while this list stayed at the original seven, and because
@@ -120,19 +125,30 @@ jobs:
                        churust-openapi churust-ratelimit churust-redis \
                        churust-templates \
                        churust; do
+            ver=$(own_version "$crate")
             code=$(curl -s -o /dev/null -w '%{http_code}' \
               -H 'User-Agent: churust-release-workflow' \
-              "https://crates.io/api/v1/crates/$crate/$VERSION")
+              "https://crates.io/api/v1/crates/$crate/$ver")
             if [ "$code" = "200" ]; then
-              echo "have    $crate $VERSION"
+              echo "have    $crate $ver"
+              # A forgotten lab bump would leave it on the previous churust-core.
+              if [ "$crate" = churust-lab ]; then
+                req=$(curl -sf -H 'User-Agent: churust-release-workflow' \
+                  "https://crates.io/api/v1/crates/$crate/$ver/dependencies" \
+                  | jq -r '.dependencies[] | select(.crate_id == "churust-core" and .kind == "normal") | .req')
+                if ! bash .github/scripts/lab-core-matches.sh "$(own_version churust-core)" "$req"; then
+                  echo "::error::churust-lab $ver is published against churust-core $req; bump churust-lab/Cargo.toml"
+                  exit 1
+                fi
+              fi
             else
-              echo "pending $crate $VERSION"
+              echo "pending $crate $ver"
               pending="$pending $crate"
             fi
           done
           echo "pending=${pending# }" >> "$GITHUB_OUTPUT"
           if [ -z "$pending" ]; then
-            echo "::notice::all crates already on crates.io at $VERSION; nothing to publish"
+            echo "::notice::all crates already on crates.io; nothing to publish"
           fi
 
       # Trusted Publishing: crates.io trades this job's OIDC identity for a
@@ -190,8 +206,13 @@ jobs:
           auto=$(gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
             -f tag_name="$GITHUB_REF_NAME" --jq '.body' 2>/dev/null || true)
 
+          own_version() {
+            cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version'
+          }
+
           {
-            echo "All fourteen Churust crates release together on \`$VERSION\`."
+            echo "Thirteen Churust crates release together on \`$VERSION\`; \`churust-lab\` is versioned on its own."
             echo
             echo '```toml'
             echo '[dependencies]'
@@ -212,7 +233,8 @@ jobs:
                        churust-openapi churust-ratelimit churust-redis \
                        churust-templates \
                        churust; do
-              echo "- [\`$c\`](https://crates.io/crates/$c/$VERSION) · [docs](https://docs.rs/$c/$VERSION)"
+              v=$(own_version "$c")
+              echo "- [\`$c\`](https://crates.io/crates/$c/$v) · [docs](https://docs.rs/$c/$v)"
             done
             echo
 

@@ -65,7 +65,16 @@ use bytes::Bytes;
 const MAX_PARTS: usize = 256;
 
 /// One part of a `multipart/form-data` body.
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::Part {
+///     name: "n".into(), filename: None, content_type: None, bytes: Default::default(),
+/// };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Part {
     /// The `name` from `Content-Disposition`.
     pub name: String,
@@ -78,6 +87,21 @@ pub struct Part {
 }
 
 impl Part {
+    /// A part named `name` holding `bytes`, with no filename or content type.
+    ///
+    /// ```
+    /// let part = churust_core::Part::new("n", "data");
+    /// assert_eq!((part.name.as_str(), part.filename, part.content_type), ("n", None, None));
+    /// ```
+    pub fn new(name: impl Into<String>, bytes: impl Into<Bytes>) -> Self {
+        Self {
+            name: name.into(),
+            filename: None,
+            content_type: None,
+            bytes: bytes.into(),
+        }
+    }
+
     /// The content as UTF-8, or `None` if it is not valid UTF-8.
     pub fn text(&self) -> Option<String> {
         String::from_utf8(self.bytes.to_vec()).ok()

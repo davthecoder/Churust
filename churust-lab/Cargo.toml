@@ -1,6 +1,7 @@
 [package]
 name = "churust-lab"
-version.workspace = true
+# Its own 0.x line, bumped by hand in every release. See RELEASING.md.
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,6 +15,9 @@ description = "Experimental extractors and middleware for Churust. Never reaches
 # Inherits `unsafe_code = "forbid"` from the workspace.
 [lints]
 workspace = true
+
+[package.metadata.release]
+shared-version = false
 
 [package.metadata.docs.rs]
 all-features = true

@@ -1,15 +1,18 @@
 # Releasing Churust
 
-All fourteen crates ship together on one version number. There is no partial
-release: `churust-core`, `churust-macros`, the eleven plugin and companion
+Thirteen crates share one version number. There is no partial
+release: `churust-core`, `churust-macros`, the ten plugin and companion
 crates, and the `churust` umbrella always carry the same version, even when only
 one of them changed.
 
+`churust-lab` is the exception: it ships in the same release but keeps its own
+`0.x` version. CI fails if it inherits the workspace version or leaves `0.x`.
+
 That number lives in exactly one place — `[workspace.package] version` in the
-root `Cargo.toml` — plus the fourteen internal entries under
+root `Cargo.toml` — plus the thirteen internal entries under
 `[workspace.dependencies]`, which must be bumped in step or the umbrella will
-depend on versions that were never published. Never edit a crate's
-`Cargo.toml` version by hand.
+depend on versions that were never published. Apart from `churust-lab`,
+never edit a crate's `Cargo.toml` version by hand.
 
 ## Cutting a release
 
@@ -17,13 +20,15 @@ depend on versions that were never published. Never edit a crate's
 part of a pull request like any other change, and the only thing that happens on
 `main` is the tag. That rules out `cargo release --execute`, which wants to
 commit and tag in one step on `main` itself. The bump is therefore made by hand
-in the release PR — there are exactly two files to touch and CI checks both.
+in the release PR — CI checks what it can.
 
 **1. In the release PR:**
 
 - Bump `[workspace.package] version` and every `version = "X.Y.Z"` under
   `[workspace.dependencies]` in the root `Cargo.toml`. They are all the same
   string, so one search and replace does it.
+- Bump `version` in `churust-lab/Cargo.toml`, staying on `0.x`. It depends on
+  the new `churust-core`, so it is published again in every release.
 - Run `cargo update --workspace` so `Cargo.lock` records the new versions. The
   lockfile is committed and CI runs `--locked`, so a stale one fails the build.
 - In `CHANGELOG.md`, turn `## [Unreleased]` into `## [Unreleased]` followed by
