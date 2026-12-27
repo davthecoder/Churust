@@ -116,7 +116,11 @@ async fn a_real_tls_request_still_works() {
     // Trust exactly the certificate we generated; nothing else.
     let pem = std::fs::read(&cert).unwrap();
     let mut roots = rustls::RootCertStore::empty();
-    for der in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for der in
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(
+            &pem,
+        )
+    {
         roots.add(der.unwrap()).unwrap();
     }
     let client_cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
@@ -232,7 +236,11 @@ async fn the_server_agrees_a_post_quantum_key_exchange() {
 
     let pem = std::fs::read(&cert).unwrap();
     let mut roots = rustls::RootCertStore::empty();
-    for der in rustls_pemfile::certs(&mut pem.as_slice()) {
+    for der in
+        <rustls::pki_types::CertificateDer as rustls::pki_types::pem::PemObject>::pem_slice_iter(
+            &pem,
+        )
+    {
         roots.add(der.unwrap()).unwrap();
     }
     let client_cfg = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(

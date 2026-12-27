@@ -1,0 +1,41 @@
+name: Semver
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Compares the public API with the last published version. `churust-lab` and the
+# `http3` feature are outside the semver promise. Behaviour and minimum-Rust
+# changes are invisible to this tool, so the changelog records those by hand.
+jobs:
+  api:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: churust
+            package: churust
+            feature-group: only-explicit-features
+            features: full,redis,client,client-tls,openapi,tls,ws,fs,multipart
+          - name: churust-core
+            package: churust-core
+            feature-group: only-explicit-features
+            features: tls,ws,fs,tower,multipart
+          - name: plugin crates
+            package: churust-auth,churust-client,churust-compression,churust-cors,churust-json,churust-logging,churust-macros,churust-openapi,churust-ratelimit,churust-redis,churust-templates
+            feature-group: all-features
+            features: ""
+    steps:
+      - uses: actions/checkout@v5
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          package: ${{ matrix.package }}
+          feature-group: ${{ matrix.feature-group }}
+          features: ${{ matrix.features }}
+          # The toolchain CI pins, so a new stable cannot change the verdict.
+          rust-toolchain: "1.101.0"

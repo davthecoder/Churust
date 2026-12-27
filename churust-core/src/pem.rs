@@ -13,6 +13,7 @@
 
 #![cfg(feature = "tls")]
 
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::io::{self, BufReader};
 
@@ -24,7 +25,9 @@ use std::io::{self, BufReader};
 pub(crate) fn load_certs(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
     let file = std::fs::File::open(path)?;
     let mut reader = BufReader::new(file);
-    rustls_pemfile::certs(&mut reader).collect::<Result<Vec<_>, _>>()
+    CertificateDer::pem_reader_iter(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(into_io)
 }
 
 /// Read a PEM private key.
@@ -37,8 +40,20 @@ pub(crate) fn load_certs(path: &str) -> io::Result<Vec<CertificateDer<'static>>>
 pub(crate) fn load_key(path: &str) -> io::Result<PrivateKeyDer<'static>> {
     let file = std::fs::File::open(path)?;
     let mut reader = BufReader::new(file);
-    rustls_pemfile::private_key(&mut reader)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no private key found"))
+    PrivateKeyDer::from_pem_reader(&mut reader).map_err(|e| match e {
+        pem::Error::NoItemsFound => {
+            io::Error::new(io::ErrorKind::InvalidInput, "no private key found")
+        }
+        other => into_io(other),
+    })
+}
+
+/// Keep the I/O error kind of a failed read; anything else is bad file content.
+fn into_io(error: pem::Error) -> io::Error {
+    match error {
+        pem::Error::Io(e) => e,
+        other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -59,6 +74,24 @@ mod tests {
             Ok(_) => panic!("expected an error for a missing file"),
             Err(e) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
         }
+    }
+
+    #[test]
+    fn a_corrupt_certificate_section_is_invalid_data() {
+        let path = std::env::temp_dir().join(format!("churust-pem-{}.pem", std::process::id()));
+        std::fs::write(
+            &path,
+            b"-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write the file");
+
+        let loaded = load_certs(path.to_str().expect("a utf-8 path"));
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(
+            loaded.expect_err("corrupt base64").kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

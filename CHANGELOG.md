@@ -13,10 +13,24 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+### Security
+
+- `MultipartStream` accepted a part whose header block ran past a boundary
+  delimiter and returned fields from a body that `Multipart` rejected. A proxy
+  that filters on field names could disagree with the handler about what was
+  sent. Such a body is now `400` in both.
+
 ### Fixed
 
+- `StaticFiles` ignored an `If-Range` value that was not ASCII and answered
+  `206` with a slice of the current file. It now sends the whole file.
 - The `churust` crate docs and the `api`, `chat` and `static` examples told
   readers to depend on version `0.2`.
+
+### Changed
+
+- The `tls` feature no longer depends on the unmaintained `rustls-pemfile`;
+  certificates and keys are parsed by `rustls` itself.
 
 ## [0.5.0] - 2026-12-26
 

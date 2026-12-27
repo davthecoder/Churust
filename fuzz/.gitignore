@@ -1,0 +1,6 @@
+target
+artifacts
+coverage
+# Only the hand-written seeds are committed.
+corpus/*/*
+!corpus/*/seed-*
