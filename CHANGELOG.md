@@ -13,6 +13,11 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+### Fixed
+
+- The `churust` crate docs and the `api`, `chat` and `static` examples told
+  readers to depend on version `0.2`.
+
 ## [0.5.0] - 2026-12-26
 
 ### Changed

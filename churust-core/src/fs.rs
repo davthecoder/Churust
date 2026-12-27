@@ -683,8 +683,11 @@ mod tests {
     }
 
     fn temp_dir_with_files() -> PathBuf {
-        // Unique-enough dir under the OS temp dir (no extra deps).
-        let base = std::env::temp_dir().join(format!("churust-fs-{}", std::process::id()));
+        // One directory per call: tests run in parallel, and rewriting a shared
+        // file truncates it under another test's read.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("churust-fs-{}-{n}", std::process::id()));
         let _ = std::fs::create_dir_all(base.join("sub"));
         std::fs::write(base.join("hello.txt"), b"hello world").unwrap();
         std::fs::write(base.join("page.html"), b"<h1>hi</h1>").unwrap();
@@ -701,6 +704,11 @@ mod tests {
                 );
             })
             .build()
+    }
+
+    #[test]
+    fn each_test_gets_its_own_directory() {
+        assert_ne!(temp_dir_with_files(), temp_dir_with_files());
     }
 
     #[tokio::test]
