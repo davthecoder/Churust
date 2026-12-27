@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.4", features = ["tls"] }
+churust = { version = "0.5", features = ["tls"] }
 ```
 
 ## Config file
@@ -26,8 +26,8 @@ Churust::from_config()
 
 ## Programmatic
 
-Use the core helper to build a rustls acceptor from PEM files (see
-`acceptor_from_pem` on docs.rs) and the builder’s TLS setters for your version.
+Point the builder’s TLS setter, or the `[tls]` table, at a PEM certificate
+chain and private key.
 
 ## Knobs
 

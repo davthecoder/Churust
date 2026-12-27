@@ -39,10 +39,15 @@ fn refuse_tls_without_the_feature(app: &App) -> std::io::Result<()> {
     if cfg!(not(feature = "tls")) && app.config().tls.is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "TLS is configured but this binary was built without the `tls` feature, \
-             so the listener would serve plaintext on a port configured for HTTPS. \
-             Enable the feature (`churust = { version = \"0.4\", features = [\"tls\"] }`) \
-             or remove the TLS configuration.",
+            concat!(
+                "TLS is configured but this binary was built without the `tls` feature, \
+                 so the listener would serve plaintext on a port configured for HTTPS. \
+                 Enable the feature (`churust = { version = \"",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR"),
+                "\", features = [\"tls\"] }`) or remove the TLS configuration."
+            ),
         ));
     }
     Ok(())

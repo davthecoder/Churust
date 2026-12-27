@@ -17,13 +17,8 @@
 //!
 //! # Versioning
 //!
-//! This crate shares the workspace version with every other Churust crate, so
-//! its number moves in lockstep even though its stability promise does not.
-//! **That is a deliberate decision, and it has an expiry:** when the rest of the
-//! workspace approaches 1.0, this crate must be exempted from `shared-version`
-//! and pinned to a `0.x` line of its own. Doing it now would complicate the
-//! release tooling for no benefit while everything is `0.x` anyway; leaving it
-//! unrecorded is how a crate accidentally ships a 1.0 it never meant to promise.
+//! This crate has its own `0.x` version and is not part of the workspace's shared
+//! one, so a 1.0 release of the rest does not promise anything about it.
 
 #![deny(missing_docs)]
 

@@ -85,8 +85,18 @@ pub(crate) fn decode_path_segment(raw: &str) -> Option<std::borrow::Cow<'_, str>
 /// assert_eq!(res.header("location"), Some("/a"));
 /// # });
 /// ```
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_core::PathPolicy) {
+///     use churust_core::PathPolicy;
+///     match e { PathPolicy::Strict | PathPolicy::Redirect | PathPolicy::Collapse => {} }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum PathPolicy {
     /// Refuse an alias: `//a` is not `/a`, and gets `404`.
     ///

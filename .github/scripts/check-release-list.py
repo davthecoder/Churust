@@ -15,6 +15,7 @@ import subprocess
 import sys
 
 WORKFLOW = ".github/workflows/release.yml"
+LAB_MANIFEST = "churust-lab/Cargo.toml"
 
 
 def main() -> int:
@@ -36,6 +37,11 @@ def main() -> int:
     listed = match.group(1).replace("\\", "").split()
 
     problems = []
+    lab = packages.get("churust-lab", {}).get("version", "0.")
+    with open(LAB_MANIFEST) as manifest:
+        inherits = re.search(r"^version\.workspace\s*=", manifest.read(), re.M)
+    if inherits or not lab.startswith("0."):
+        problems.append("churust-lab must keep its own 0.x version")
     for name in sorted(set(packages) - set(listed)):
         problems.append(f"{name} is publishable but missing from {WORKFLOW}")
     for name in sorted(set(listed) - set(packages)):

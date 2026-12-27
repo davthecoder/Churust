@@ -52,7 +52,7 @@ async fn main() -> std::io::Result<()> {
 
 ```toml
 [dependencies]
-churust = "0.4"
+churust = "0.5"
 ```
 
 That is all the example above needs. Later examples also use `serde`,
@@ -66,7 +66,7 @@ Plugins and transports are opt-in features on the umbrella crate — depend on
 directly:
 
 ```toml
-churust = { version = "0.4", features = ["full", "ws", "fs", "tls"] }
+churust = { version = "0.5", features = ["full", "ws", "fs", "tls"] }
 ```
 
 | Feature | Pulls in | Gives you |
@@ -91,11 +91,12 @@ churust = { version = "0.4", features = ["full", "ws", "fs", "tls"] }
 Since 0.4.0, `tls`, `http3` and `client-tls` use `aws-lc-rs`, so
 building them needs a C compiler, and cross-compiling takes more setup.
 
-Default features are empty, so a plain `churust = "0.4"` compiles the core
+Default features are empty, so a plain `churust = "0.5"` compiles the core
 engine and nothing else.
 
-Every Churust crate is released in lockstep on one version number, so
+Churust crates are released in lockstep on one version number, so
 `churust-core`, `churust-json`, and the rest always match the umbrella version.
+`churust-lab` is the exception: it keeps a `0.x` version of its own.
 
 ## Features
 
@@ -367,7 +368,7 @@ r.get("/echo", |ws: WebSocketUpgrade| async move {
 ```
 
 ```toml
-churust = { version = "0.4", features = ["ws"] }
+churust = { version = "0.5", features = ["ws"] }
 ```
 
 See [`examples/chat`](https://github.com/davthecoder/Churust/tree/main/examples/chat) for an echo endpoint plus a broadcast room.
@@ -400,7 +401,7 @@ paths, symlink escapes) with `404`, and streams the file in chunks. See
 [`examples/static`](https://github.com/davthecoder/Churust/tree/main/examples/static).
 
 ```toml
-churust = { version = "0.4", features = ["fs"] }
+churust = { version = "0.5", features = ["fs"] }
 ```
 
 ## Core concepts
@@ -482,6 +483,13 @@ examples, and a docs build.
 Published on crates.io — the badge above carries the current version. Pre-1.0,
 so the API is settling rather than settled: expect breaking changes in minor
 releases until 1.0.
+
+Two things stay outside the semver promise even then: `churust-lab`, and HTTP/3
+(the `http3` feature), which exposes `quinn` types and may break in a minor
+release.
+
+The public API also uses `tower-service`, `tower-layer`, `futures-core` and
+`tracing::Level`, all on `0.x`. They are the ecosystem's interfaces and stay.
 
 Everything documented above works today:
 

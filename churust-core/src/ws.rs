@@ -19,6 +19,16 @@
 //! });
 //! # }
 //! ```
+//!
+//! `tungstenite` and `hyper` types are not part of the public API:
+//!
+//! ```compile_fail
+//! let _: tokio_tungstenite::tungstenite::Message = churust_core::ws::Message::Close.into();
+//! ```
+//!
+//! ```compile_fail
+//! use churust_core::ws::OnUpgradeHandle;
+//! ```
 
 use crate::call::Call;
 use crate::error::{Error, Result};
@@ -42,7 +52,7 @@ use tokio_tungstenite::WebSocketStream;
 /// engine inserts one into a [`Call`]'s extensions for WebSocket
 /// handshake requests; [`WebSocketUpgrade`] takes it back out.
 #[derive(Clone)]
-pub struct OnUpgradeHandle(Arc<Mutex<Option<OnUpgrade>>>);
+pub(crate) struct OnUpgradeHandle(Arc<Mutex<Option<OnUpgrade>>>);
 
 /// Frame and message size caps for an upgraded socket, seeded into the call by
 /// the engine so `on_upgrade` can apply them without reaching for global state.
@@ -50,7 +60,14 @@ pub struct OnUpgradeHandle(Arc<Mutex<Option<OnUpgrade>>>);
 /// The two are separate on purpose: a peer that respects the frame cap can
 /// still send an unbounded number of small continuation frames that reassemble
 /// into one enormous message.
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::ws::WsLimits { max_frame_bytes: 1, max_message_bytes: 2 };
+/// ```
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct WsLimits {
     /// Maximum size of a single frame, in bytes.
     pub max_frame_bytes: usize,
@@ -58,9 +75,24 @@ pub struct WsLimits {
     pub max_message_bytes: usize,
 }
 
+impl WsLimits {
+    /// Caps of `max_frame_bytes` per frame and `max_message_bytes` per message.
+    ///
+    /// ```
+    /// let limits = churust_core::ws::WsLimits::new(1, 2);
+    /// assert_eq!((limits.max_frame_bytes, limits.max_message_bytes), (1, 2));
+    /// ```
+    pub fn new(max_frame_bytes: usize, max_message_bytes: usize) -> Self {
+        Self {
+            max_frame_bytes,
+            max_message_bytes,
+        }
+    }
+}
+
 impl OnUpgradeHandle {
     /// Wrap a pending upgrade.
-    pub fn new(on_upgrade: OnUpgrade) -> Self {
+    pub(crate) fn new(on_upgrade: OnUpgrade) -> Self {
         Self(Arc::new(Mutex::new(Some(on_upgrade))))
     }
 
@@ -100,7 +132,17 @@ use tokio_tungstenite::tungstenite::Message as TMessage;
 
 /// A WebSocket message. A deliberately small enum so user code never has to name
 /// `tungstenite` types.
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_core::ws::Message) {
+///     use churust_core::ws::Message;
+///     match e { Message::Text(_) | Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Close => {} }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Message {
     /// A UTF-8 text frame.
     Text(String),
@@ -114,29 +156,25 @@ pub enum Message {
     Close,
 }
 
-impl From<Message> for TMessage {
-    fn from(m: Message) -> Self {
-        match m {
-            Message::Text(s) => TMessage::Text(s.into()),
-            Message::Binary(b) => TMessage::Binary(b.into()),
-            Message::Ping(b) => TMessage::Ping(b.into()),
-            Message::Pong(b) => TMessage::Pong(b.into()),
-            Message::Close => TMessage::Close(None),
-        }
+fn into_wire(m: Message) -> TMessage {
+    match m {
+        Message::Text(s) => TMessage::Text(s.into()),
+        Message::Binary(b) => TMessage::Binary(b.into()),
+        Message::Ping(b) => TMessage::Ping(b.into()),
+        Message::Pong(b) => TMessage::Pong(b.into()),
+        Message::Close => TMessage::Close(None),
     }
 }
 
-impl From<TMessage> for Message {
-    fn from(m: TMessage) -> Self {
-        match m {
-            TMessage::Text(s) => Message::Text(s.to_string()),
-            TMessage::Binary(b) => Message::Binary(b.to_vec()),
-            TMessage::Ping(b) => Message::Ping(b.to_vec()),
-            TMessage::Pong(b) => Message::Pong(b.to_vec()),
-            TMessage::Close(_) => Message::Close,
-            // Raw frames are not surfaced to user code.
-            _ => Message::Close,
-        }
+fn from_wire(m: TMessage) -> Message {
+    match m {
+        TMessage::Text(s) => Message::Text(s.to_string()),
+        TMessage::Binary(b) => Message::Binary(b.to_vec()),
+        TMessage::Ping(b) => Message::Ping(b.to_vec()),
+        TMessage::Pong(b) => Message::Pong(b.to_vec()),
+        TMessage::Close(_) => Message::Close,
+        // Raw frames are not surfaced to user code.
+        _ => Message::Close,
     }
 }
 
@@ -195,7 +233,7 @@ impl WebSocket {
         let got = self.inner.next().await;
         self.activity.touch();
         match got {
-            Some(Ok(msg)) => Some(Ok(msg.into())),
+            Some(Ok(msg)) => Some(Ok(from_wire(msg))),
             Some(Err(e)) => Some(Err(Error::internal(format!("websocket recv: {e}")))),
             None => None,
         }
@@ -205,7 +243,7 @@ impl WebSocket {
     pub async fn send(&mut self, msg: Message) -> Result<()> {
         let out = self
             .inner
-            .send(msg.into())
+            .send(into_wire(msg))
             .await
             .map_err(|e| Error::internal(format!("websocket send: {e}")));
         self.activity.touch();
@@ -474,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn message_round_trips_through_tungstenite() {
+    fn wire_conversion_round_trips() {
         let cases = [
             Message::Text("hi".into()),
             Message::Binary(vec![1, 2, 3]),
@@ -483,10 +521,10 @@ mod tests {
             Message::Close,
         ];
         for m in cases {
-            let t: TMessage = m.clone().into();
-            let back: Message = t.into();
-            assert_eq!(m, back);
+            assert_eq!(from_wire(into_wire(m.clone())), m);
         }
+        let raw = tokio_tungstenite::tungstenite::protocol::frame::Frame::ping(Vec::new());
+        assert_eq!(from_wire(TMessage::Frame(raw)), Message::Close);
     }
 
     #[test]

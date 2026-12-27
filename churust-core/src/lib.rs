@@ -194,7 +194,7 @@ pub fn secure_compare(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> bool {
 mod pem;
 
 #[cfg(feature = "tls")]
-pub mod tls;
+mod tls;
 
 /// HTTP/3 over QUIC (feature `http3`).
 #[cfg(feature = "http3")]

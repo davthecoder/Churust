@@ -1,8 +1,8 @@
 # cargo-release configuration.
 #
-# Every Churust crate ships as one release on one version number. There is no
-# such thing as bumping churust-json without bumping churust-core — the whole
-# workspace moves together, always.
+# Thirteen crates ship as one release on one version number. There is no such
+# thing as bumping churust-json without bumping churust-core. churust-lab is the
+# exception: it keeps its own 0.x line (see RELEASING.md).
 #
 #   cargo release patch    # 0.1.0 -> 0.1.1   (dry run, prints the plan)
 #   cargo release minor --execute
@@ -11,7 +11,7 @@
 # triggers .github/workflows/release.yml, and CI is what actually uploads to
 # crates.io — so a release is always reproducible from a clean checkout.
 
-# One version across all crates, including the publish = false examples.
+# One version across the crates, including the publish = false examples.
 shared-version = true
 
 # CI publishes, not your laptop. See the workflow.

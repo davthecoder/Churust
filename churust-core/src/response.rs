@@ -31,7 +31,18 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 /// assert_eq!(res.status, StatusCode::CREATED);
 /// assert_eq!(res.body.as_slice(), Some(&b"created"[..]));
 /// ```
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::Response {
+///     status: Default::default(),
+///     headers: Default::default(),
+///     body: churust_core::Body::Bytes(Default::default()),
+/// };
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Response {
     /// The HTTP status code of the response.
     pub status: StatusCode,

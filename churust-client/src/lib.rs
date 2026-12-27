@@ -77,7 +77,17 @@ type Connector = hyper_rustls::HttpsConnector<hyper_util::client::legacy::connec
 type Connector = hyper_util::client::legacy::connect::HttpConnector;
 
 /// Everything that can go wrong sending a request.
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_client::ClientError) {
+///     use churust_client::ClientError;
+///     match e { ClientError::Url(_) | ClientError::Request(_) | ClientError::Transport(_) | ClientError::Timeout(_) | ClientError::BodyTooLarge(_) | ClientError::Body(_) | ClientError::Decode(_) | ClientError::TooManyRedirects(_) => {} }
+/// }
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ClientError {
     /// The URL could not be parsed, or names a scheme this client cannot speak.
     Url(String),

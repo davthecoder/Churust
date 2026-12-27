@@ -273,7 +273,14 @@ impl Middleware for LogMiddleware {
 /// assert_eq!(res.header("x-request-id"), Some(res.text().as_str()));
 /// # });
 /// ```
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_logging::RequestId { request_id: "r".into(), trace_id: "t".into() };
+/// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RequestId {
     /// Unique to this request.
     pub request_id: String,
@@ -283,6 +290,19 @@ pub struct RequestId {
 }
 
 impl RequestId {
+    /// An id pair chosen by the caller, for tests and custom middleware.
+    ///
+    /// ```
+    /// let id = churust_logging::RequestId::new("r", "t");
+    /// assert_eq!((id.request_id.as_str(), id.trace_id.as_str()), ("r", "t"));
+    /// ```
+    pub fn new(request_id: impl Into<String>, trace_id: impl Into<String>) -> Self {
+        Self {
+            request_id: request_id.into(),
+            trace_id: trace_id.into(),
+        }
+    }
+
     fn from_call(call: &Call) -> Self {
         // W3C traceparent: version-traceid-spanid-flags, e.g.
         // 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01

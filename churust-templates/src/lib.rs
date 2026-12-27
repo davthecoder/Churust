@@ -233,7 +233,17 @@ impl Templates {
 }
 
 /// Why a template environment could not be built at startup.
+///
+/// Variants may be added in a minor release, so a `match` needs a `_` arm:
+///
+/// ```compile_fail
+/// fn f(e: churust_templates::TemplateSetupError) {
+///     use churust_templates::TemplateSetupError;
+///     match e { TemplateSetupError::MissingDir(_) | TemplateSetupError::Empty(_) | TemplateSetupError::Io(..) | TemplateSetupError::Parse(..) => {} }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TemplateSetupError {
     /// The directory does not exist or is not a directory.
     MissingDir(String),

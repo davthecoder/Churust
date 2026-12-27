@@ -178,8 +178,8 @@ control it.
 
 ## Releases
 
-Maintainers only, and there is no partial release: all fourteen crates share one
-version and go out together. See [RELEASING.md](RELEASING.md).
+Maintainers only, and there is no partial release: thirteen crates share one
+version, and `churust-lab` goes out with them on a `0.x` version of its own. See [RELEASING.md](RELEASING.md).
 
 Don't bump versions in an ordinary PR. `main` is protected, so the bump happens
 in a dedicated release PR and the tag is pushed to `main` afterwards — a tag is

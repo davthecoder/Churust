@@ -62,7 +62,14 @@ pub trait Plugin {
 /// Populated from defaults, an optional [`Config`](crate::Config), and the
 /// builder's DSL setters. Read it back from a built app with
 /// [`App::config`].
+///
+/// Fields may be added in a minor release, so it cannot be built literally:
+///
+/// ```compile_fail
+/// let _ = churust_core::ServerConfig { port: 1, ..Default::default() };
+/// ```
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServerConfig {
     /// Bind address host.
     pub host: String,

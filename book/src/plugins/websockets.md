@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.4", features = ["ws"] }
+churust = { version = "0.5", features = ["ws"] }
 ```
 
 ## Upgrade
