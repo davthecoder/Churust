@@ -245,8 +245,12 @@ jobs:
 
           # --latest is what puts the "Latest" badge on the release; --verify-tag
           # refuses to invent a tag that is not already pushed.
+          # A release candidate must not take the "Latest" badge.
+          kind=--latest
+          case "$VERSION" in *-*) kind=--prerelease ;; esac
+
           gh release create "$GITHUB_REF_NAME" \
             --title "Churust $GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/notes.md" \
-            --latest \
+            "$kind" \
             --verify-tag

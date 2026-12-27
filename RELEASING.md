@@ -43,6 +43,9 @@ in the release PR — CI checks what it can.
   crate docs. `.github/scripts/check-doc-versions.py` lists what is left.
 - New or changed public API appears in an example, either an existing one or a
   new one.
+- To deprecate an item, add `#[deprecated(since = "X.Y.0", note = "…")]` naming
+  the replacement and record it under `Deprecated` in `CHANGELOG.md`. It stays
+  for at least one minor release and is removed only in a major.
 
 **2. Merge the PR.**
 

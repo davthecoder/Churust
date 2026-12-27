@@ -14,6 +14,10 @@ Current series documented in this guide: **0.5.x**.
 - Pre-1.0: **breaking changes may appear in minor** bumps (`0.4` → `0.5`).  
 - Prefer caret pins on the minor you tested: `churust = "0.5"`.
 
+The promises that start at 1.0.0 are on the [Stability](stability.md) page.
+
+Coming from 0.4? See [Migrating from 0.4 to 1.0](migrating-to-1.0.md).
+
 ## Migrating between minors
 
 1. Read the changelog section for the target version.  
