@@ -31,6 +31,9 @@ in the release PR — CI checks what it can.
   the new `churust-core`, so it is published again in every release.
 - Run `cargo update --workspace` so `Cargo.lock` records the new versions. The
   lockfile is committed and CI runs `--locked`, so a stale one fails the build.
+  `fuzz/` and `benchmarks/soak/` are separate workspaces with their own
+  lockfiles: run `cargo update --workspace --manifest-path <dir>/Cargo.toml`
+  for each, or `benchmarks/soak/run.sh` stops at `--locked`.
 - In `CHANGELOG.md`, turn `## [Unreleased]` into `## [Unreleased]` followed by
   `## [X.Y.Z] - YYYY-MM-DD`, and add the compare links at the bottom. The
   release workflow pulls the section matching the tag's version into the GitHub

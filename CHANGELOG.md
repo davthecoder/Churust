@@ -13,6 +13,8 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-27
+
 ### Security
 
 - `MultipartStream` accepted a part whose header block ran past a boundary
@@ -1706,7 +1708,8 @@ First public release.
   panicking handler returns 500 rather than killing the server), and no version
   banner.
 
-[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/davthecoder/Churust/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/davthecoder/Churust/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/davthecoder/Churust/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/davthecoder/Churust/compare/v0.3.3...v0.4.0
