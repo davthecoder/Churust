@@ -75,13 +75,15 @@ key; see [Configuration keys](../reference/config.md).
 `host` (`127.0.0.1`), `port` (`8080`) and `path_policy` (`strict`) complete the
 section. Keep `max_connections` below the process file descriptor limit.
 
-## A known limit: floods of silent TLS connections
+## A known limit: floods of stalled TLS handshakes
 
-A connection takes one of `max_tls_handshakes` slots before it has sent a byte.
-While silent sockets arrive faster than the slots are freed, new TLS clients
-queue behind them and can be dropped. Memory stays bounded and the server
-recovers when the flood stops. On a public address, put a load balancer or
-reverse proxy that limits connections per source in front.
+A connection takes one of `max_tls_handshakes` slots once its whole
+`ClientHello` has arrived. When all are taken and another connection is waiting,
+a handshake that has held its slot for over a second is aborted. Peers that send
+a `ClientHello` and stall, faster than `max_tls_handshakes` per second, can
+still keep new TLS clients queued until they are dropped. Memory stays bounded
+and the server recovers when the flood stops. On a public address, put a load
+balancer or reverse proxy that limits connections per source in front.
 
 ## Observability
 

@@ -33,7 +33,7 @@ chain and private key.
 
 | Setting | Meaning |
 | --- | --- |
-| `max_tls_handshakes` | Concurrent handshakes (asymmetric work) |
+| `max_tls_handshakes` | Concurrent handshakes (asymmetric work). Taken once the `ClientHello` is complete; one held over 1 s is aborted if another is waiting |
 | `tls_handshake_timeout_ms` | Bounds queueing **and** the handshake itself |
 
 Both also bound QUIC handshakes when the `http3` feature is on: a QUIC handshake

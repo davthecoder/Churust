@@ -13,6 +13,13 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+### Security
+
+- A flood of silent TLS connections could keep every `max_tls_handshakes` slot
+  taken and lock new clients out. A connection now takes a slot only once its
+  whole `ClientHello` has arrived, and when another is waiting, a handshake that
+  has held one for over a second is aborted. HTTP/3 is unchanged.
+
 ## [0.5.1] - 2026-12-27
 
 ### Security

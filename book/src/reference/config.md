@@ -22,7 +22,7 @@ an empty one counts as unset.
 | `write_timeout_ms` | `30000` | Close a connection whose writes make no progress this long; `0` disables. HTTP/1 and HTTP/2 sockets only |
 | `max_connections` | `25000` | Concurrent connections; `0` unlimited |
 | `max_tls_handshakes` | `256` | Concurrent TLS handshakes (QUIC included) |
-| `tls_handshake_timeout_ms` | `10000` | Handshake (+ queue) deadline |
+| `tls_handshake_timeout_ms` | `10000` | Handshake deadline, the wait for the `ClientHello` and for a slot included |
 | `shutdown_timeout_ms` | `30000` | Bounded drain on shutdown |
 | `path_policy` | `"strict"` | `strict` \| `redirect` \| `collapse` |
 
