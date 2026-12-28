@@ -113,12 +113,14 @@ pub(crate) async fn accept(
 ) -> Option<TlsStream<TcpStream>> {
     let shake = async {
         let hello = tokio_rustls::LazyConfigAcceptor::new(Default::default(), stream).await?;
-        let handshake = hello.into_stream(acceptor.config().clone());
+        // `into_stream` runs the key exchange and signature as it is called, so
+        // it comes after the slot.
         let Some(budget) = budget else {
-            return handshake.await;
+            return hello.into_stream(acceptor.config().clone()).await;
         };
         let aborted = || std::io::Error::other("aborted to free a handshake slot");
         let (_slot, evicted) = budget.admit().await.ok_or_else(aborted)?;
+        let handshake = hello.into_stream(acceptor.config().clone());
         tokio::select! {
             done = handshake => done,
             _ = evicted => Err(aborted()),
@@ -138,4 +140,86 @@ pub(crate) async fn accept(
     // warning per probe is its own denial of service on the log pipeline.
     done.map_err(|e| tracing::debug!(%peer, error = %e, "TLS handshake failed"))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio_rustls::rustls;
+
+    /// Counts how often the server gets as far as choosing a certificate, which
+    /// is where it starts the key exchange and signature.
+    #[derive(Debug)]
+    struct Counting {
+        key: Arc<rustls::sign::CertifiedKey>,
+        asked: AtomicUsize,
+    }
+
+    impl rustls::server::ResolvesServerCert for Counting {
+        fn resolve(
+            &self,
+            _: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            Some(self.key.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn no_cryptography_is_done_before_a_slot_is_free() {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+        let resolver = Arc::new(Counting {
+            key: Arc::new(rustls::sign::CertifiedKey::new(
+                vec![made.cert.der().clone()],
+                provider.key_provider.load_private_key(key.into()).unwrap(),
+            )),
+            asked: AtomicUsize::new(0),
+        });
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(resolver.clone());
+
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut hello = Vec::new();
+        let mut connection = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        while connection.wants_write() {
+            connection.write_tls(&mut hello).unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        peer.write_all(&hello).await.unwrap();
+        let (stream, addr) = listener.accept().await.unwrap();
+
+        let budget = Budget::new(1);
+        let (taken, _evicted) = budget.admit().await.unwrap();
+        let waiting = tokio::spawn(accept(
+            tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+            stream,
+            Some(budget),
+            Some(Duration::from_secs(5)),
+            addr,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(resolver.asked.load(Ordering::SeqCst), 0, "still queued");
+
+        drop(taken);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(resolver.asked.load(Ordering::SeqCst), 1);
+        waiting.abort();
+    }
 }
