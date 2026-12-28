@@ -89,6 +89,8 @@ pub mod app;
 pub use app::{App, AppBuilder, Churust, Plugin, ServerConfig};
 
 pub mod engine;
+#[cfg(feature = "tls")]
+mod handshake;
 
 /// Security response headers applied by default. See [`SecurityHeaders`].
 pub mod security;

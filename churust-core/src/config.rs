@@ -199,6 +199,10 @@ pub struct ServerSection {
     /// Much smaller than [`max_connections`](Self::max_connections) on purpose:
     /// a handshake is asymmetric work — cheap to ask for, expensive to answer —
     /// so it needs its own, tighter bound.
+    ///
+    /// Over TCP a connection takes a slot only once its whole ClientHello has
+    /// arrived. When every slot is taken and another connection is waiting, the
+    /// oldest handshake is aborted if it has held its slot for over a second.
     pub max_tls_handshakes: usize,
     /// How long a TLS handshake may take before the connection is dropped, in
     /// milliseconds (default `10000`). `0` disables the bound.

@@ -157,22 +157,76 @@ async fn a_tls_client_that_stops_reading_releases_its_slot() {
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
 }
 
-#[tokio::test]
-async fn a_handshake_flood_frees_its_slots_at_the_deadline() {
-    let (builder, connector) = tls("flood");
-    let app = routes(builder.max_tls_handshakes(4).tls_handshake_timeout_ms(500));
-    let (addr, _stop) = serve(app).await;
-
-    let mut silent = Vec::new();
-    for _ in 0..64 {
-        silent.push(TcpStream::connect(addr).await.unwrap());
+/// The first flight a real client sends, to replay and then say nothing more.
+fn client_hello(connector: &tokio_rustls::TlsConnector) -> Vec<u8> {
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut client = rustls::ClientConnection::new(connector.config().clone(), name).unwrap();
+    let mut hello = Vec::new();
+    while client.wants_write() {
+        client.write_tls(&mut hello).unwrap();
     }
+    hello
+}
 
-    // The deadline includes the wait for a handshake slot, so a client that
-    // arrives during the flood can be dropped with it. One that arrives after
-    // the flood's deadline must find the slots free again.
-    tokio::time::sleep(Duration::from_millis(800)).await;
+/// Open `count` connections that send `opening` and then stall.
+async fn stall(addr: SocketAddr, count: usize, opening: &[u8]) -> Vec<TcpStream> {
+    let mut peers = Vec::new();
+    for _ in 0..count {
+        let mut peer = TcpStream::connect(addr).await.unwrap();
+        peer.write_all(opening).await.unwrap();
+        peers.push(peer);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    peers
+}
 
-    let answer = get(&connector, addr, Duration::from_secs(2)).await;
+#[tokio::test]
+async fn silent_sockets_hold_no_handshake_slot() {
+    let (builder, connector) = tls("silent");
+    let (addr, _stop) = serve(routes(builder.max_tls_handshakes(4))).await;
+    let _peers = stall(addr, 64, b"").await;
+
+    let answer = get(&connector, addr, Duration::from_millis(500)).await;
     assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+}
+
+#[tokio::test]
+async fn an_unfinished_client_hello_holds_no_handshake_slot() {
+    let (builder, connector) = tls("partial");
+    let (addr, _stop) = serve(routes(builder.max_tls_handshakes(4))).await;
+    let _peers = stall(addr, 64, &client_hello(&connector)[..1]).await;
+
+    let answer = get(&connector, addr, Duration::from_millis(500)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_stalled_handshake_is_aborted_after_a_second_if_another_is_waiting() {
+    let (builder, connector) = tls("evict");
+    let (addr, _stop) = serve(routes(builder.max_tls_handshakes(4))).await;
+    let _peers = stall(addr, 4, &client_hello(&connector)).await;
+
+    let started = Instant::now();
+    let answer = get(&connector, addr, Duration::from_secs(3)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    // Not sooner: a handshake younger than a second keeps its slot.
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_millis(700), "{waited:?}");
+}
+
+#[tokio::test]
+async fn a_burst_larger_than_the_handshake_budget_is_queued_not_aborted() {
+    let (builder, connector) = tls("burst");
+    let (addr, _stop) = serve(routes(builder.max_tls_handshakes(2))).await;
+
+    let clients: Vec<_> = (0..64)
+        .map(|_| {
+            let connector = connector.clone();
+            tokio::spawn(async move { get(&connector, addr, Duration::from_secs(5)).await })
+        })
+        .collect();
+    for client in clients {
+        let answer = client.await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+    }
 }

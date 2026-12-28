@@ -455,7 +455,9 @@ impl AppBuilder {
     /// perform, so it gets its own tighter bound.
     ///
     /// Applies to HTTP/3 as well, whose QUIC handshake is a TLS 1.3 handshake
-    /// and asymmetric in the same way.
+    /// and asymmetric in the same way. Which TCP connections hold a slot, and
+    /// for how long, is described on
+    /// [`ServerConfig::max_tls_handshakes`](crate::ServerConfig::max_tls_handshakes).
     pub fn max_tls_handshakes(mut self, n: usize) -> Self {
         self.config.max_tls_handshakes = n;
         self

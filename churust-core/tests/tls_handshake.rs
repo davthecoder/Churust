@@ -186,14 +186,25 @@ async fn the_deadline_covers_the_queue_and_not_just_the_handshake() {
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Every peer opens and stalls the same way: a plausible TLS record header
-    // and then nothing. Only one of them can be handshaking at a time.
+    // Every peer sends a real ClientHello and then nothing. Only one of them
+    // can be handshaking at a time; a partial hello would not take a slot.
+    let client = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut hello = Vec::new();
+    let mut connection = rustls::ClientConnection::new(std::sync::Arc::new(client), name).unwrap();
+    while connection.wants_write() {
+        connection.write_tls(&mut hello).unwrap();
+    }
     let mut socks = Vec::with_capacity(PEERS);
     for _ in 0..PEERS {
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-        sock.write_all(&[0x16, 0x03, 0x01, 0x00, 0xff])
-            .await
-            .unwrap();
+        sock.write_all(&hello).await.unwrap();
         socks.push(sock);
     }
 
@@ -201,11 +212,13 @@ async fn the_deadline_covers_the_queue_and_not_just_the_handshake() {
     // the depth of the queue rather than about how long connecting took.
     let t0 = Instant::now();
     for (i, sock) in socks.iter_mut().enumerate() {
-        let mut buf = [0u8; 64];
-        match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {}
-            Ok(Ok(n)) => panic!("peer {i} expected a drop, read {n} bytes"),
-            Err(_) => panic!("peer {i} was still queued after 10s"),
+        // The one with the slot is sent the server's flight before the drop.
+        let mut answer = Vec::new();
+        if tokio::time::timeout(Duration::from_secs(10), sock.read_to_end(&mut answer))
+            .await
+            .is_err()
+        {
+            panic!("peer {i} was still queued after 10s");
         }
     }
     let elapsed = t0.elapsed();
