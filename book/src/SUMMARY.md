@@ -53,6 +53,8 @@
 - [Security defaults](reference/security.md)
 - [What is not supported](reference/non-goals.md)
 - [Changelog & migration](reference/changelog.md)
+- [Stability](reference/stability.md)
+- [Migrating from 0.4 to 1.0](reference/migrating-to-1.0.md)
 
 # Community
 

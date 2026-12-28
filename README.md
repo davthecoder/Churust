@@ -481,15 +481,11 @@ examples, and a docs build.
 ## Status
 
 Published on crates.io — the badge above carries the current version. Pre-1.0,
-so the API is settling rather than settled: expect breaking changes in minor
-releases until 1.0.
-
-Two things stay outside the semver promise even then: `churust-lab`, and HTTP/3
-(the `http3` feature), which exposes `quinn` types and may break in a minor
-release.
-
-The public API also uses `tower-service`, `tower-layer`, `futures-core` and
-`tracing::Level`, all on `0.x`. They are the ecosystem's interfaces and stay.
+so expect breaking changes in minor releases until 1.0. What 1.0 promises —
+semantic versioning and its two exclusions (`churust-lab`, HTTP/3), the
+dependencies in the public API, supported versions, the minimum Rust version and
+deprecation — is on the
+[stability page](https://davthecoder.github.io/Churust/reference/stability.html).
 
 Everything documented above works today:
 

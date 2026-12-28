@@ -31,4 +31,14 @@ printf 'Current series documented here: **0.5.x**.\n' >"$root/book/src/x.md"
 expect 1 "stale series line"
 rm "$root/book/src/x.md" "$root/examples/a/Cargo.toml"
 expect 1 "nothing to check"
+
+# A requirement of "1.0" does not resolve to a pre-release, so during a release
+# candidate the whole version has to be written out.
+printf '[workspace.package]\nversion = "1.0.0-rc.1"\n' >"$root/Cargo.toml"
+printf 'churust = "1.0.0-rc.1"\ncargo add churust@1.0.0-rc.1\n' >"$root/book/src/x.md"
+expect 0 "the full pre-release version"
+printf 'churust = "1.0"\n' >"$root/book/src/x.md"
+expect 1 "a short requirement during a pre-release"
+printf 'churust = "1.0.0-rc.2"\n' >"$root/book/src/x.md"
+expect 1 "another release candidate"
 echo "check-doc-versions: ok"

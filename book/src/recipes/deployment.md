@@ -27,11 +27,75 @@ See [Configuration keys](../reference/config.md).
 
 | Concern | Suggestion |
 | --- | --- |
-| TLS | Terminate at reverse proxy **or** enable `tls` in-process |
-| Logs | `tracing` subscriber → stdout; ship to your aggregator |
+| TLS | Terminate at reverse proxy **or** [in process](#tls-in-process) |
+| Logs | [`tracing` subscriber](#observability) → stdout; ship to your aggregator |
 | Health | A cheap `GET /health` or `/ready` route |
 | Graceful stop | SIGTERM or Ctrl-C drains; keep `shutdown_timeout_ms` (default 30 s) under the orchestrator's grace period (`docker stop` waits 10 s) |
-| Connections | Tune `max_connections`, keep-alive, timeouts for your traffic |
+| Connections | Tune the [limits](#limits-and-timeouts) for your traffic |
+
+## TLS in process
+
+Enable the `tls` feature and give the server a PEM certificate chain and key,
+with `.tls("cert.pem", "key.pem")` or in `churust.toml`:
+
+```toml
+[tls]
+cert = "/run/secrets/cert.pem"
+key = "/run/secrets/key.pem"
+```
+
+The files are read at startup, so restart after renewing a certificate.
+
+## Limits and timeouts
+
+Each is a key under `[server]` and an environment variable:
+`CHURUST_SERVER_` plus the key in capitals. `0` does not mean the same for every
+key; see [Configuration keys](../reference/config.md).
+
+| Key | Default | Bounds |
+| --- | --- | --- |
+| `max_body_bytes` | 1048576 | Request body |
+| `max_headers` | 100 | Headers per request (HTTP/1) |
+| `max_path_segments` | 64 | Path depth |
+| `request_timeout_ms` | 30000 | One request |
+| `header_read_timeout_ms` | 10000 | Waiting for the request head |
+| `keep_alive_ms` | 75000 | Idle connection |
+| `write_timeout_ms` | 30000 | A response the client is not reading |
+| `max_connections` | 25000 | Concurrent connections |
+| `backlog` | 1024 | Accept queue |
+| `max_tls_handshakes` | 256 | Concurrent TLS handshakes |
+| `tls_handshake_timeout_ms` | 10000 | TLS handshake, queueing included |
+| `shutdown_timeout_ms` | 30000 | Drain on shutdown |
+| `h2_max_header_list_size` | 16384 | HTTP/2 header block |
+| `h2_max_concurrent_streams` | 200 | Streams per HTTP/2 connection |
+| `ws_max_frame_bytes` | 1048576 | WebSocket frame |
+| `ws_max_message_bytes` | 4194304 | WebSocket message |
+| `ws_idle_timeout_ms` | 300000 | Silent WebSocket |
+
+`host` (`127.0.0.1`), `port` (`8080`) and `path_policy` (`strict`) complete the
+section. Keep `max_connections` below the process file descriptor limit.
+
+## A known limit: floods of silent TLS connections
+
+A connection takes one of `max_tls_handshakes` slots before it has sent a byte.
+While silent sockets arrive faster than the slots are freed, new TLS clients
+queue behind them and can be dropped. Memory stays bounded and the server
+recovers when the flood stops. On a public address, put a load balancer or
+reverse proxy that limits connections per source in front.
+
+## Observability
+
+```rust,ignore
+use churust::logging::CallLogging;
+
+tracing_subscriber::fmt::init();
+Churust::server().install(CallLogging::new());
+```
+
+`CallLogging` (feature `logging`) logs one event per request, and sends an
+`x-request-id` header with each response. Handlers read the same id with the
+`RequestId` extractor, which also carries the trace id of an inbound W3C
+`traceparent`. Add `tracing-subscriber` to your own dependencies.
 
 ## Reverse proxy sketch (nginx)
 
@@ -55,12 +119,14 @@ forwarded client IP header instead of the proxy’s address — use
 ## Containers
 
 ```dockerfile
-FROM rust:1.101 as build
+FROM rust:1-trixie AS build
+# The image can trail a new Rust release, so name the toolchain you need.
+RUN rustup default 1.101.0
 WORKDIR /app
 COPY . .
 RUN cargo build --release -p my-api
 
-FROM gcr.io/distroless/cc-debian12
+FROM gcr.io/distroless/cc-debian13
 COPY --from=build /app/target/release/my-api /my-api
 ENV CHURUST_SERVER_HOST=0.0.0.0
 ENV CHURUST_SERVER_PORT=8080

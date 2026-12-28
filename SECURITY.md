@@ -6,17 +6,19 @@ are security bugs, and we treat them that way.
 
 ## Supported versions
 
-All seven Churust crates share a single version number and are released
-together. Only the latest published version is supported; fixes ship forward as
-a new release, not as patches to old ones.
+The `churust` crates share a single version number and are released together
+(`churust-lab` has its own). Only the latest published version is supported;
+fixes ship forward as a new release, not as patches to old ones. While a release
+candidate is on trial, the latest stable release and the latest candidate are
+both supported.
 
 | Version | Supported |
 | --- | --- |
 | 0.5.x | yes |
 | < 0.5 | no |
 
-While Churust is pre-1.0, a security fix may land in a minor release with a
-breaking change if that is what correctness requires.
+A security fix may land in a minor release with a breaking change if that is
+what correctness requires.
 
 ## Reporting a vulnerability
 
