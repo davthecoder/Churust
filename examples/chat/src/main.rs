@@ -28,7 +28,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust = { version = "0.5", features = ["ws"] }
+//! churust = { version = "0.6", features = ["ws"] }
 //! ```
 //!
 //! Note there is no `tokio` entry, even though this example uses

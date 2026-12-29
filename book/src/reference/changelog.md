@@ -6,13 +6,13 @@ Full history lives in the repository:
 
 **[CHANGELOG.md](https://github.com/davthecoder/Churust/blob/main/CHANGELOG.md)**
 
-Current series documented in this guide: **0.5.x**.
+Current series documented in this guide: **0.6.x**.
 
 ## How Churust versions
 
 - All `churust*` crates share one version (lockstep), except `churust-lab`.  
 - Pre-1.0: **breaking changes may appear in minor** bumps (`0.4` → `0.5`).  
-- Prefer caret pins on the minor you tested: `churust = "0.5"`.
+- Prefer caret pins on the minor you tested: `churust = "0.6"`.
 
 The promises that start at 1.0.0 are on the [Stability](stability.md) page.
 

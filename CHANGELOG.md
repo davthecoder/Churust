@@ -13,6 +13,8 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Security
 
 - A flood of silent TLS connections could keep every `max_tls_handshakes` slot
@@ -1715,7 +1717,8 @@ First public release.
   panicking handler returns 500 rather than killing the server), and no version
   banner.
 
-[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/davthecoder/Churust/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/davthecoder/Churust/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/davthecoder/Churust/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/davthecoder/Churust/compare/v0.4.0...v0.4.1

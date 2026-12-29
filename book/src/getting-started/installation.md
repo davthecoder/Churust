@@ -4,17 +4,17 @@
 
 ```toml
 [dependencies]
-churust = "0.5"
+churust = "0.6"
 ```
 
 Plugins and transports are **opt-in features** on `churust`. Prefer enabling
 features on the umbrella crate rather than depending on plugin crates directly:
 
 ```toml
-churust = { version = "0.5", features = ["full", "ws", "fs", "tls"] }
+churust = { version = "0.6", features = ["full", "ws", "fs", "tls"] }
 ```
 
-Default features are empty: plain `churust = "0.5"` compiles the core engine and
+Default features are empty: plain `churust = "0.6"` compiles the core engine and
 nothing else.
 
 Churust crates are released in **lockstep** on one version number, so
@@ -50,18 +50,18 @@ ergonomic helper.
 
 ```toml
 # JSON API with auth and logging
-churust = { version = "0.5", features = ["json", "logging", "cors", "auth"] }
+churust = { version = "0.6", features = ["json", "logging", "cors", "auth"] }
 # same as:
-churust = { version = "0.5", features = ["full"] }
+churust = { version = "0.6", features = ["full"] }
 
 # Real-time chat
-churust = { version = "0.5", features = ["ws"] }
+churust = { version = "0.6", features = ["ws"] }
 
 # Static site + streaming
-churust = { version = "0.5", features = ["fs"] }
+churust = { version = "0.6", features = ["fs"] }
 
 # Production HTTPS
-churust = { version = "0.5", features = ["tls"] }
+churust = { version = "0.6", features = ["tls"] }
 ```
 
 ## Serde

@@ -21,7 +21,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust = "0.5"
+//! churust = "0.6"
 //! serde = { version = "1", features = ["derive"] }
 //! ```
 //!

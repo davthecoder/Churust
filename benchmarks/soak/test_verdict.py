@@ -30,6 +30,10 @@ class Verdict(unittest.TestCase):
     def test_memory_that_keeps_growing_fails(self):
         self.assert_fails(series(rss=lambda m: 50_000 + 40 * m), "memory")
 
+    def test_noise_spikes_on_level_memory_pass(self):
+        rss = lambda m: 60_000 if m % 97 == 0 else 50_000
+        self.assertEqual(verdict(series(rss=rss), ""), [])
+
     def test_leaking_descriptors_fail(self):
         self.assert_fails(series(fds=lambda m: 40 + m // 20), "descriptors")
 

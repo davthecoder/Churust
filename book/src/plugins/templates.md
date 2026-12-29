@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.5", features = ["templates"] }
+churust = { version = "0.6", features = ["templates"] }
 ```
 
 ## Setup
