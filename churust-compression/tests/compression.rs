@@ -505,3 +505,70 @@ mod range_consistency {
         );
     }
 }
+
+mod breach {
+    use churust_compression::Compression;
+    use churust_core::{Call, Churust, Response, Session, Sessions, TestClient};
+    use http::{header, HeaderValue};
+
+    async fn encoding(name: header::HeaderName, value: &'static str) -> Option<String> {
+        let app = Churust::server()
+            .install(Compression::new())
+            .routing(|r| {
+                r.get("/", move |_c: Call| {
+                    let name = name.clone();
+                    async move {
+                        Response::text("secret ".repeat(500))
+                            .with_header(name, HeaderValue::from_static(value))
+                    }
+                });
+            })
+            .build();
+        let res = TestClient::new(app)
+            .get("/")
+            .header("accept-encoding", "gzip")
+            .send()
+            .await;
+        assert_eq!(res.header("vary"), Some("accept-encoding"));
+        res.header("content-encoding").map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn a_response_that_looks_private_is_not_compressed() {
+        for (name, value) in [
+            (header::SET_COOKIE, "a=b"),
+            (header::CACHE_CONTROL, "private"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CACHE_CONTROL, "max-age=0, No-Store"),
+            (header::CACHE_CONTROL, "private=\"x-user\""),
+            (header::CACHE_CONTROL, "no-transform"),
+        ] {
+            assert_eq!(encoding(name.clone(), value).await, None, "{name}: {value}");
+        }
+        assert_eq!(
+            encoding(header::CACHE_CONTROL, "public, max-age=60").await,
+            Some("gzip".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_cookie_counts_whatever_the_install_order() {
+        let app = Churust::server()
+            .install(Sessions::cookie("k"))
+            .install(Compression::new())
+            .routing(|r| {
+                r.get("/", |s: Session| async move {
+                    s.set("csrf", "token");
+                    "secret ".repeat(500)
+                });
+            })
+            .build();
+        let res = TestClient::new(app)
+            .get("/")
+            .header("accept-encoding", "gzip")
+            .send()
+            .await;
+        assert!(res.header("set-cookie").is_some());
+        assert_eq!(res.header("content-encoding"), None);
+    }
+}

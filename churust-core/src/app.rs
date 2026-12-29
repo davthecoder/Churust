@@ -3,12 +3,11 @@
 //! [`ServerConfig`].
 
 use crate::call::Call;
-use crate::pipeline::{Middleware, Next, Phase};
+use crate::pipeline::{catch_handler_panic, catch_panic, status_response, Middleware, Next, Phase};
 use crate::response::Response;
 use crate::router::{BorrowedMatch, Match, RouteBuilder, Router};
 use crate::state::StateMap;
 use bytes::Bytes;
-use futures_util::FutureExt;
 use http::header::ALLOW;
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use std::sync::Arc;
@@ -219,6 +218,8 @@ impl Default for ServerConfig {
 /// # });
 /// ```
 pub struct AppBuilder {
+    #[cfg(feature = "tls")]
+    tls_config: Option<Arc<rustls::ServerConfig>>,
     router: Router,
     middleware: Vec<(Phase, Arc<dyn Middleware>)>,
     config: ServerConfig,
@@ -244,6 +245,8 @@ impl AppBuilder {
             state: StateMap::default(),
             security: Some(crate::security::SecurityHeaders::default()),
             on_error: None,
+            #[cfg(feature = "tls")]
+            tls_config: None,
             extra_binds: Vec::new(),
         }
     }
@@ -554,6 +557,33 @@ impl AppBuilder {
         self
     }
 
+    /// Serve TLS with your own [`rustls::ServerConfig`](crate::rustls), for
+    /// what a certificate and key path cannot express: certificate rotation and
+    /// SNI through its certificate resolver, mutual TLS through its client
+    /// verifier. Used by every TCP entry point. HTTP/3 does **not** use it.
+    ///
+    /// An empty `alpn_protocols` becomes `h2`, then `http/1.1`; a non-empty list
+    /// is kept.
+    ///
+    /// Serving fails with `InvalidInput` if [`tls`](Self::tls) or a `[tls]`
+    /// table is also set, on a Unix socket, if the ALPN list names anything but
+    /// `h2`, `http/1.1` or `http/1.0`, or if `max_early_data_size` is not `0`
+    /// (early data can be replayed).
+    ///
+    /// ```
+    /// use churust_core::{rustls, Churust};
+    /// use std::sync::Arc;
+    ///
+    /// fn serve_with(config: rustls::ServerConfig) {
+    ///     let _app = Churust::server().tls_config(Arc::new(config)).build();
+    /// }
+    /// ```
+    #[cfg(feature = "tls")]
+    pub fn tls_config(mut self, config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls_config = Some(config);
+        self
+    }
+
     /// Register a shared application-state value of type `T`, retrieved later
     /// via the [`State`](crate::State) extractor or
     /// [`Call::state`](crate::Call::state). One value is held per type;
@@ -846,8 +876,12 @@ impl AppBuilder {
         // same set by the transport itself. It cannot ask the middleware,
         // because by then it is an opaque `Arc<dyn Middleware>` in a list.
         let security = self.security.clone();
+        #[cfg(feature = "tls")]
+        let custom_tls = self.tls_config.is_some();
+        #[cfg(not(feature = "tls"))]
+        let custom_tls = false;
+        let tls_enabled = custom_tls || self.config.tls.is_some();
         if let Some(headers) = self.security {
-            let tls_enabled = self.config.tls.is_some();
             mw.push((
                 Phase::Setup,
                 Arc::new(headers.into_middleware(tls_enabled)) as Arc<dyn Middleware>,
@@ -858,6 +892,8 @@ impl AppBuilder {
         let middleware: Arc<[Arc<dyn Middleware>]> = mw.into_iter().map(|(_, m)| m).collect();
         App {
             inner: Arc::new(AppInner {
+                #[cfg(feature = "tls")]
+                tls_config: self.tls_config,
                 router: self.router,
                 middleware,
                 requests: crate::engine::semaphore(self.config.max_in_flight_requests),
@@ -872,6 +908,8 @@ impl AppBuilder {
 
 #[derive(Clone)]
 pub(crate) struct AppInner {
+    #[cfg(feature = "tls")]
+    tls_config: Option<Arc<rustls::ServerConfig>>,
     router: Router,
     /// Built once, shared by every request. See [`Next`] for why this is a
     /// slice behind an `Arc` rather than something the pipeline rebuilds.
@@ -925,6 +963,20 @@ impl App {
         &self.inner.config
     }
 
+    /// Whether the TCP transports terminate TLS, from paths or a whole config.
+    pub(crate) fn uses_tls(&self) -> bool {
+        #[cfg(feature = "tls")]
+        if self.inner.tls_config.is_some() {
+            return true;
+        }
+        self.inner.config.tls.is_some()
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn tls_config(&self) -> Option<&Arc<rustls::ServerConfig>> {
+        self.inner.tls_config.as_ref()
+    }
+
     /// The server-wide budget of running handlers; `None` when unlimited.
     pub(crate) fn requests(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         self.inner.requests.clone()
@@ -945,15 +997,14 @@ impl App {
     /// plaintext mode. Over TCP the builder's own certificate is the only
     /// evidence available, so the flag is false there and
     /// `config.tls.is_some()` decides.
-    /// HTTP/3 only. The TCP transports take a
+    /// For HTTP/3 and in-process requests. The TCP transports take a
     /// [`security_snapshot`](App::security_snapshot) once per connection
     /// instead, so that the response path can consume its `App` rather than
     /// keep a second one alive to ask this question afterwards. h3 has no
     /// equivalent per-connection hook to hang it from.
-    #[cfg(feature = "http3")]
     pub(crate) fn apply_security_headers(&self, headers: &mut HeaderMap, over_tls: bool) {
         if let Some(security) = &self.inner.security {
-            security.apply_to(headers, over_tls || self.inner.config.tls.is_some());
+            security.apply_to(headers, over_tls || self.uses_tls());
         }
     }
 
@@ -995,7 +1046,7 @@ impl App {
         self.inner
             .security
             .as_ref()
-            .map(|s| (s.clone(), self.inner.config.tls.is_some()))
+            .map(|s| (s.clone(), self.uses_tls()))
     }
 
     /// The single request entry point: run one request through the full
@@ -1043,11 +1094,31 @@ impl App {
         self.clone()
             .process_call(Call::new(method, uri, headers, body), extensions)
             .await
+            .unwrap_or_else(|status| {
+                // Never been through the security-header layer.
+                let mut res = status_response(status);
+                self.apply_security_headers(&mut res.headers, false);
+                res
+            })
     }
 
     /// Run the pipeline over an already-built [`Call`]. Engine use: this is how
     /// a streaming request body reaches a handler without being buffered first.
-    pub(crate) async fn process_call(self, call: Call, extensions: http::Extensions) -> Response {
+    ///
+    /// `Err` is a request refused for a malformed host, or a panic that unwound
+    /// the middleware: the caller composes the response, and nothing has
+    /// applied the security headers to it.
+    pub(crate) async fn process_call(
+        self,
+        call: Call,
+        extensions: http::Extensions,
+    ) -> Result<Response, StatusCode> {
+        // Here because every transport passes through.
+        if !call.has_valid_host() {
+            tracing::warn!(path = %call.uri().path(), "rejected a malformed Host");
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let (method, uri) = (call.method().clone(), call.uri().clone());
         let fut = async move {
             let mut call = call;
             call.seed_extensions(extensions);
@@ -1061,11 +1132,7 @@ impl App {
             }
             self.run_pipeline(call).await
         };
-        match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
-            Ok(res) => res,
-            Err(_) => Response::text("Internal Server Error")
-                .with_status(StatusCode::INTERNAL_SERVER_ERROR),
-        }
+        catch_panic(&method, &uri, fut).await
     }
 
     /// Every TCP address this app should listen on: the configured `host:port`
@@ -1258,7 +1325,9 @@ impl App {
     /// it. Every clone of that pointer is an atomic read-modify-write on one
     /// cache line shared by every core serving requests, and the request path
     /// used to do five of them; this is the last one, and it does not happen.
-    async fn run_pipeline(self, call: Call) -> Response {
+    async fn run_pipeline(self, mut call: Call) -> Response {
+        // Before any middleware reads `path()`.
+        self.inner.spell_slash(&mut call);
         Next::new(self.inner).run(call).await
     }
 }
@@ -1354,6 +1423,26 @@ impl AppInner {
         &self.middleware
     }
 
+    /// Make `path()` end in `/` exactly when the route that serves it does, so
+    /// an exact comparison in a check cannot be slipped past. Only `Collapse`
+    /// serves a slash the route lacks; the other policies refuse it. A wildcard
+    /// route keeps the request's own.
+    fn spell_slash(&self, call: &mut Call) {
+        let trim = self.config.path_policy == crate::path::PathPolicy::Collapse
+            && call.path().ends_with('/');
+        if !trim && !self.router.has_slash_routes() {
+            return;
+        }
+        match self
+            .router
+            .served_slash(call.method(), call.uri().path(), call)
+        {
+            Some(true) => call.set_trailing_slash(true),
+            Some(false) if trim => call.set_trailing_slash(false),
+            _ => {}
+        }
+    }
+
     /// Route one call and run whatever the router found: the centre of the
     /// onion, reached once the middleware chain is spent.
     ///
@@ -1363,6 +1452,8 @@ impl AppInner {
     /// uniformly. `Terminal::App` names it without allocating.
     pub(crate) async fn dispatch(self: Arc<Self>, mut call: Call) -> Response {
         let inner = self;
+        // Again: a middleware may have rewritten the URI.
+        inner.spell_slash(&mut call);
         {
             {
                 // Borrowed from the call's URI, not copied out of it. This was
@@ -1370,7 +1461,10 @@ impl AppInner {
                 // request, for a string every read below could have borrowed.
                 // The borrow ends at the last read of `path`, which is before
                 // `set_params` needs the call mutably.
-                let path = call.uri().path();
+                // `raw` decides whether the spelling is an alias; everything
+                // else reads the canonical `path`.
+                let raw = call.uri().path();
+                let path = call.path();
                 let method = call.method().clone();
 
                 // RFC 9110 §9.3.7: `OPTIONS *` asks about the server as a
@@ -1390,9 +1484,9 @@ impl AppInner {
                 // router, so there is a single decision point for it.
                 //
                 // "Here" is the endpoint, which is the *innermost* layer: the
-                // middleware chain has already run on the way in, so middleware
-                // observes the raw spelling and only the router and the
-                // handlers are downstream of the decision. That is deliberate,
+                // middleware chain has already run on the way in, reading the
+                // canonical `Call::path`, and only the router and the handlers
+                // are downstream of the decision. That is deliberate,
                 // not an oversight. A refusal or a redirect is an ordinary
                 // response that has to travel back out through the chain to be
                 // finished — security headers live in `Phase::Setup` and
@@ -1400,17 +1494,18 @@ impl AppInner {
                 // reachable as handler output, so a decision taken outside the
                 // chain would ship an alias refusal with neither.
                 //
-                // Nothing is bypassable by it under `Strict` or `Redirect`:
-                // whatever a prefix-keyed middleware concludes from the raw
-                // spelling, the endpoint replaces the response regardless, so
-                // no handler runs. `Collapse` does keep the hazard, because it
-                // serves the alias and does not rewrite the URI — which is what
-                // `PathPolicy::Collapse` documents itself as, and why it is a
-                // migration step rather than a supported posture.
-                let canonical = crate::path::canonical_path(path);
+                // A dot segment has no spelling to redirect to: a client would
+                // resolve it into another resource.
+                if inner.config.path_policy != crate::path::PathPolicy::Collapse
+                    && path.split('/').any(|s| s == "." || s == "..")
+                {
+                    return Response::text("Not Found").with_status(StatusCode::NOT_FOUND);
+                }
+
+                let canonical = crate::path::canonical_path(raw);
                 let unescaped = inner.router.respell_literals(
                     &method,
-                    canonical.as_deref().unwrap_or(path),
+                    canonical.as_deref().unwrap_or(raw),
                     &call,
                 );
                 if let Some(canonical) = unescaped.or(canonical) {
@@ -1492,15 +1587,16 @@ impl AppInner {
 
                 if let Some(params) = params {
                     call.set_params(params);
-                    // The borrow of the router ends when `handle` returns: it
-                    // hands back an owned `'static` future, so nothing is held
-                    // across the await.
-                    let fut = match (handler, &owned_handler) {
-                        (Some(h), _) => h.handle(call),
-                        (None, Some(h)) => h.handle(call),
-                        (None, None) => unreachable!("params implies a handler"),
-                    };
-                    let res = fut.await;
+                    let (method, uri) = (method, call.uri().clone());
+                    let flag = call.panic_flag();
+                    let res = catch_handler_panic(flag, &method, &uri, async {
+                        match (handler, &owned_handler) {
+                            (Some(h), _) => h.handle(call).await,
+                            (None, Some(h)) => h.handle(call).await,
+                            (None, None) => unreachable!("params implies a handler"),
+                        }
+                    })
+                    .await;
                     return if synthesized_head {
                         strip_body(res)
                     } else {
@@ -1512,7 +1608,12 @@ impl AppInner {
                     // Unreachable: a `Found` was turned into a handler above.
                     Match::Found { handler, params } => {
                         call.set_params(params);
-                        handler.handle(call).await
+                        let uri = call.uri().clone();
+                        let flag = call.panic_flag();
+                        catch_handler_panic(flag, &method, &uri, async {
+                            handler.handle(call).await
+                        })
+                        .await
                     }
                     // Same generator as the `OPTIONS` arm above: one resource,
                     // one answer. `None` means nothing is registered here at

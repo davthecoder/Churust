@@ -13,6 +13,77 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+### Added
+
+- `AppBuilder::tls_config` (feature `tls`): serve TCP with your own
+  `rustls::ServerConfig`, for certificate rotation, SNI and mutual TLS. `rustls`
+  is re-exported. HTTP/3 does not use it.
+
+### Security
+
+- **Breaking:** `Part::filename` and `Field::filename` return a safe basename:
+  no path, no control characters, `None` if nothing usable remains. The value as
+  sent is `untrusted_filename()`.
+- **Breaking:** a WebSocket handshake whose `Origin` is not the request's own
+  host and port gets `403`. List other origins with
+  `.state(ws::AllowedOrigins::new([...]))`. Requests without `Origin` are
+  accepted. The scheme is not compared, so TLS-terminating proxies work; a proxy
+  must preserve `Host`.
+- **Breaking:** `Compression` leaves responses with `Set-Cookie` or
+  `Cache-Control: private`, `no-store` or `no-transform` uncompressed (BREACH).
+  `no-transform` is the per-response opt-out. This reduces the risk and does not
+  remove it.
+- **Breaking:** `Compression` is installed in `Phase::Monitoring`, outside every
+  `Phase::Plugins` layer whatever the install order.
+- **Breaking:** session cookies are `Secure` by default. For local development
+  over plain `http`, use `Sessions::secure(false)`.
+- **Breaking:** sessions last 24 hours by default, for every store: the cookie
+  carries `Max-Age=86400`. `CookieStore` refuses a cookie with no signed expiry,
+  so **visitors holding one are signed out on upgrade**. Change it with
+  `max_age`, or opt out with `Sessions::without_max_age`
+  (`CookieStore::without_max_age`).
+
+### Changed
+
+- **Breaking:** `Call::path` is canonical before any middleware, guard or
+  handler: repeated slashes collapsed; `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @`
+  as themselves; every other byte `%XX` in upper-case hex (so `%2F`, `%5C`,
+  `%25`, `%7C` for `|`, `%C3%A9` for `é`); decoded once. `/files/%40internal`
+  now reads `/files/@internal`. Write the literals you compare against in this
+  form, and authorize on `path()`, never on `Call::uri`, which keeps the target
+  as sent. Tower layers see the canonical path. Captured values are unchanged.
+- **Breaking:** `Call::path` ends in `/` exactly when the route serving the
+  request was registered with one (a wildcard route keeps the request's own),
+  so under `collapse` `/admin/` reads `/admin`.
+- **Breaking:** under `strict` and `redirect`, a path with a `.` or `..`
+  segment in any spelling (`..`, `%2E%2E`, `.%2E`, `%2E`) gets `404`, including
+  one a `{param}` would have captured. `collapse` serves it as before.
+- **Breaking:** a malformed `Host` or `:authority` is answered `400` before any
+  middleware, on every transport: empty, userinfo (`user@host`), spaces, `/`,
+  `\`, `?`, `#`, non-ASCII, a broken `%` escape, a port that is not a number up
+  to 65535, an unbracketed or invalid IPv6 address, an IPv6 zone, or anything
+  but a port after `]`. `Call::host` returns `None` for these.
+
+### Fixed
+
+- Graceful shutdown closes its listeners before draining, so a new connection
+  is refused instead of being accepted and then reset. `serve_unix` removes its
+  socket file at the same moment.
+- Linux, `run_sharded` and `serve_sharded`: a second server on a port already
+  being served fails with `AddrInUse` instead of silently sharing it. A port of
+  `0` now gives every worker the same port.
+- A panicking handler's `500` now passes back through the middleware, so
+  `on_error`, logging, CORS and security headers apply to it. A panic in
+  middleware still answers `500` with the security headers. Both are logged with
+  `tracing::error!`; that line omits the panic message, which Rust's panic hook
+  still prints to stderr.
+- A panicked request persists no session change.
+- `Sessions::with_store` gives the cookie the lifetime of a `CookieStore` set
+  with `with_max_age` or `without_max_age`, not 24 hours. Custom stores can
+  state theirs with `SessionStore::session_max_age`.
+- A request whose canonical path is too long to hand to a tower layer gets `414`
+  instead of panicking.
+
 ## [0.7.0] - 2026-12-29
 
 ### Deprecated

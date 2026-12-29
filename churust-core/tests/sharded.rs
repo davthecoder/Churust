@@ -216,3 +216,18 @@ fn no_addresses_is_an_error() {
         churust_core::engine::serve_sharded(app, Vec::new(), 2, std::future::pending::<()>());
     assert!(result.is_err(), "serving nowhere reported success");
 }
+
+/// `SO_REUSEPORT` lets this server's own workers share a port; it must not let a
+/// second server join them.
+#[test]
+fn a_second_server_on_the_same_port_is_refused() {
+    let (port, _server) = start(2);
+    let addr = format!("127.0.0.1:{port}").parse().expect("an address");
+    let app = Churust::server().build();
+    let second = churust_core::engine::serve_sharded(app, vec![addr], 2, std::future::ready(()));
+    assert_eq!(
+        second.map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::AddrInUse)
+    );
+    assert!(get(port, "/hello").contains("hello"));
+}

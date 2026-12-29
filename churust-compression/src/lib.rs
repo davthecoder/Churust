@@ -44,6 +44,36 @@
 //!   computed against the identity representation, so compressing the selected
 //!   span would make the offsets describe bytes that are not there.
 //! - Statuses that carry no body at all (`1xx`, `204`, `304`).
+//! - Responses with `Set-Cookie`, or `Cache-Control: private`, `no-store` or
+//!   `no-transform`.
+//!
+//! # Compression and secrets (BREACH)
+//!
+//! A compressed length shows how well the body compressed. If one body holds a
+//! secret (a CSRF token, an account number) and also echoes input an attacker
+//! chooses, the attacker can have the victim's browser send many guesses, watch
+//! the sizes on the wire, and recover the secret through TLS.
+//!
+//! Skipping the responses above **reduces the risk and does not remove it**: a
+//! page built from a session that did not change, or from an `Authorization`
+//! header, carries none of those headers and is still compressed. Mark such a
+//! response yourself. `no-transform` is the per-response opt-out, and it also
+//! tells proxies not to compress:
+//!
+//! ```
+//! use churust_core::Response;
+//! use http::{header::CACHE_CONTROL, HeaderValue};
+//!
+//! let res = Response::text("balance: 10")
+//!     .with_header(CACHE_CONTROL, HeaderValue::from_static("no-transform"));
+//! ```
+//!
+//! The plugin sees only what is inside it. It does not see a `Set-Cookie` (or
+//! `Cache-Control`) added on the way out by a layer in [`Phase::Setup`], or by a
+//! [`Phase::Monitoring`] layer installed before it, and compresses that
+//! response; nor does route-level `intercept` see one added by app-wide
+//! middleware. Set such cookies from [`Phase::Plugins`] or later (where
+//! `Sessions` runs), or from a `Monitoring` layer installed after this plugin.
 //!
 //! `Vary: Accept-Encoding` is added to **every** response the plugin sees, not
 //! only compressed ones. A cache that stored one variant without it would serve
@@ -76,8 +106,8 @@ use bytes::Bytes;
 use churust_core::{AppBuilder, Body, Call, Middleware, Next, Phase, Plugin, Response};
 use futures_util::StreamExt;
 use http::header::{
-    HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG,
+    HeaderValue, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, SET_COOKIE,
 };
 use http::{Method, StatusCode};
 use std::sync::Arc;
@@ -418,6 +448,10 @@ impl Compression {
         if res.headers.contains_key(CONTENT_ENCODING) {
             return false;
         }
+        // BREACH: see the crate docs.
+        if res.headers.contains_key(SET_COOKIE) || forbids_compression(res) {
+            return false;
+        }
         let content_type = res
             .headers
             .get(CONTENT_TYPE)
@@ -447,6 +481,21 @@ impl Compression {
             None => true,
         }
     }
+}
+
+/// Whether `Cache-Control` marks the response private or opts it out.
+fn forbids_compression(res: &Response) -> bool {
+    res.headers.get_all(CACHE_CONTROL).iter().any(|value| {
+        // Unreadable is treated as private.
+        value.to_str().map_or(true, |value| {
+            value.split(',').any(|directive| {
+                let name = directive.split('=').next().unwrap_or("").trim();
+                ["private", "no-store", "no-transform"]
+                    .iter()
+                    .any(|d| name.eq_ignore_ascii_case(d))
+            })
+        })
+    })
 }
 
 /// The identity length a `HEAD` reply is quoting, if it quotes one.
@@ -671,10 +720,12 @@ impl Middleware for Compression {
 }
 
 impl Plugin for Compression {
-    /// Installed in [`Phase::Plugins`]. Anything that inspects a response body
+    /// Installed in [`Phase::Monitoring`], outside every [`Phase::Plugins`]
+    /// layer whatever the install order, so a cookie one of those sets is seen.
+    /// Anything that inspects a response body
     /// must sit inside this layer, since outside it the body is compressed.
     fn install(self: Box<Self>, app: &mut AppBuilder) {
-        app.add_middleware_in(Phase::Plugins, Arc::new(*self));
+        app.add_middleware_in(Phase::Monitoring, Arc::new(*self));
     }
 }
 

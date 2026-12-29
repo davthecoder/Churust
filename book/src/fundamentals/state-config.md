@@ -102,6 +102,16 @@ Core includes a cookie primitive with safe defaults (`HttpOnly`,
 server-side sessions, use [Redis sessions](../plugins/redis.md) (`redis`
 feature).
 
+Session cookies are `Secure` and last 24 hours from the last change. For local
+development over plain `http`, turn `Secure` off, or the browser will not send
+the cookie back:
+
+```rust
+Sessions::cookie(key)
+    .secure(false)   // local development only
+    .max_age(3600)   // or .without_max_age()
+```
+
 ## Next
 
 → [Testing with TestClient](testing.md)

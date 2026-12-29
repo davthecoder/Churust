@@ -12,14 +12,16 @@ get without turning on optional features.
 | Request timeouts | Bound the client's wait and the reading of its body, not handler work: use `max_in_flight_requests` and deadlines on outgoing calls |
 | Header-read timeouts | From **accept**, not only after protocol selection (slow-loris) |
 | Header / path-depth caps | Limit parser work |
-| Panic isolation | Panicking handler → `500`; process keeps serving |
+| Panic isolation | Panicking handler → `500` through the middleware and `on_error`, process keeps serving. Churust's log line omits the panic message; Rust's panic hook still prints it to stderr, so keep secrets out of it |
 | Version banner | Not advertised |
 | Path policy | Default `strict` refuses non-canonical paths |
+| Host validation | A malformed `Host` or `:authority` → `400` on every transport |
 
 ## Cookies
 
-Cookie helper defaults: **`HttpOnly`**, **`SameSite=Lax`**. Prefer signed
-sessions; use Redis when revocation must be real.
+Cookie helper defaults: **`HttpOnly`**, **`SameSite=Lax`**. Session cookies are
+also **`Secure`** and expire after **24 hours**. Prefer signed sessions; use
+Redis when revocation must be real.
 
 ## Secrets
 
@@ -42,6 +44,7 @@ Default builder is restrictive (no origins). Wildcard
 - Opt-in rustls TLS  
 - Ambiguous `Transfer-Encoding` + `Content-Length` refused  
 - WebSocket frame/message caps when `ws` is enabled  
+- Cross-origin [WebSocket handshakes](../plugins/websockets.md) refused  
 
 ## Static files
 

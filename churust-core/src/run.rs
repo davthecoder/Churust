@@ -21,14 +21,14 @@ pub(crate) fn deadline(timeout_ms: u64) -> Option<Instant> {
 ///
 /// `Err` is the status of a response the caller has to compose, which therefore
 /// has not been through the pipeline: `408` for a passed deadline, `500` for a
-/// task that failed. Returning it, or dropping this future, leaves the task running; `hold` is dropped when the task ends.
+/// task that failed or a panic in middleware. Returning it, or dropping this future, leaves the task running; `hold` is dropped when the task ends.
 pub(crate) async fn run<F, H>(
     process: F,
     deadline: Option<Instant>,
     hold: H,
 ) -> Result<Response, StatusCode>
 where
-    F: Future<Output = Response> + Send + 'static,
+    F: Future<Output = Result<Response, StatusCode>> + Send + 'static,
     H: Send + 'static,
 {
     let task = tokio::spawn(
@@ -48,10 +48,12 @@ where
     };
     // Handler panics are caught inside `process`; this is the runtime going
     // away, or a panic outside that guard.
-    joined.map_err(|e| {
-        tracing::error!(error = %e, "request task failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })
+    joined
+        .map_err(|e| {
+            tracing::error!(error = %e, "request task failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+        .and_then(|res| res)
 }
 
 /// Say that a `408` left its handler running, at most once a second.

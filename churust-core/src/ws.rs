@@ -20,6 +20,29 @@
 //! # }
 //! ```
 //!
+//! # Cross-site handshakes
+//!
+//! A browser attaches the visitor's cookies to a WebSocket handshake started by
+//! any site, and CORS does not apply to it. So a handshake carrying an `Origin`
+//! is refused with `403` unless that origin names the request's own host and
+//! port (the URI authority, else `Host`) or is listed in [`AllowedOrigins`].
+//! A request without `Origin` is not from a browser page and is accepted, so
+//! this is no substitute for authentication.
+//!
+//! The scheme is **not** compared for the request's own origin: behind a
+//! TLS-terminating proxy the server sees plain HTTP while the page is `https`.
+//! A port left out of either side is the default for the origin's scheme (`80`
+//! or `443`). So a page served over `http` from the same host counts as the same
+//! origin; send `Strict-Transport-Security` if that matters. A proxy that
+//! rewrites `Host` must be told to preserve it, or the public origin listed.
+//!
+//! ```no_run
+//! use churust_core::ws::AllowedOrigins;
+//! use churust_core::Churust;
+//!
+//! let app = Churust::server().state(AllowedOrigins::new(["https://app.example.com"]));
+//! ```
+//!
 //! `tungstenite` and `hyper` types are not part of the public API:
 //!
 //! ```compile_fail
@@ -37,7 +60,7 @@ use crate::response::Response;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use http::header::{
-    CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
+    CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
     SEC_WEBSOCKET_VERSION, UPGRADE,
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
@@ -47,6 +70,104 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
+
+/// Further origins that may open a WebSocket, installed with
+/// [`AppBuilder::state`](crate::AppBuilder::state). Each is compared in full:
+/// scheme, host and port. See the [module docs](self).
+#[derive(Debug, Clone)]
+pub struct AllowedOrigins(Vec<Origin>);
+
+impl AllowedOrigins {
+    /// Allow these origins, written as a browser sends them:
+    /// `scheme://host[:port]`.
+    ///
+    /// # Panics
+    ///
+    /// On anything else, including `*`, `null` and a trailing `/`.
+    pub fn new<I, S>(origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self(
+            origins
+                .into_iter()
+                .map(|o| {
+                    let o = o.as_ref();
+                    Origin::parse(o).unwrap_or_else(|| panic!("`{o}` is not an origin"))
+                })
+                .collect(),
+        )
+    }
+}
+
+/// An `Origin` value in comparable form.
+#[derive(Debug, Clone, PartialEq)]
+struct Origin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl Origin {
+    fn parse(value: &str) -> Option<Self> {
+        let (scheme, authority) = value.split_once("://")?;
+        if scheme.is_empty() || !crate::call::is_host_and_port(authority.as_bytes()) {
+            return None;
+        }
+        let scheme = scheme.to_ascii_lowercase();
+        let (host, port) = host_and_port(authority);
+        let port = port.or(match scheme.as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        });
+        Some(Self { scheme, host, port })
+    }
+}
+
+/// Split a validated authority, folding case and the fully-qualified dot.
+fn host_and_port(authority: &str) -> (String, Option<u16>) {
+    let (host, port) = match authority.rsplit_once(':') {
+        // A colon inside `[..]` is part of an IPv6 address, not a port.
+        Some((host, port)) if !port.contains(']') => (host, port.parse().ok()),
+        _ => (authority, None),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    (host.to_ascii_lowercase(), port)
+}
+
+/// Whether the handshake's `Origin`, if it has one, may open a socket.
+fn origin_allowed(call: &Call) -> bool {
+    let mut origins = call.headers().get_all(ORIGIN).iter();
+    let Some(value) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(origin) = value.to_str().ok().and_then(Origin::parse) else {
+        return false;
+    };
+    if call
+        .state::<AllowedOrigins>()
+        .is_some_and(|allowed| allowed.0.contains(&origin))
+    {
+        return true;
+    }
+    let authority = call
+        .uri()
+        .authority()
+        .map(|a| a.as_str())
+        .or_else(|| call.header(HOST.as_str()));
+    // Only an `http(s)` page can be "the same origin" as this server.
+    matches!(origin.scheme.as_str(), "http" | "https")
+        && authority.is_some_and(|authority| {
+            let (host, port) = host_and_port(authority);
+            let default = if origin.scheme == "http" { 80 } else { 443 };
+            host == origin.host && Some(port.unwrap_or(default)) == origin.port
+        })
+}
 
 /// A cloneable, takeable holder for hyper's pending connection upgrade. The
 /// engine inserts one into a [`Call`]'s extensions for WebSocket
@@ -273,7 +394,8 @@ impl WebSocket {
 /// an argument, then calls [`on_upgrade`](WebSocketUpgrade::on_upgrade).
 ///
 /// Extraction fails with **426 Upgrade Required** if the request is not a valid
-/// WebSocket handshake.
+/// WebSocket handshake, and with **403 Forbidden** if its `Origin` is neither
+/// the request's own nor in [`AllowedOrigins`].
 pub struct WebSocketUpgrade {
     on_upgrade: OnUpgrade,
     accept_key: HeaderValue,
@@ -299,6 +421,13 @@ impl FromCallParts for WebSocketUpgrade {
                 "expected a WebSocket upgrade request",
             )
             .with_response_header(UPGRADE, HeaderValue::from_static("websocket")));
+        }
+
+        if !origin_allowed(call) {
+            return Err(Error::new(
+                StatusCode::FORBIDDEN,
+                "WebSocket origin not allowed",
+            ));
         }
 
         let key = call

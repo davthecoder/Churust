@@ -23,6 +23,16 @@
 //! # });
 //! ```
 //!
+//! # Filenames come from the client
+//!
+//! [`Part::filename`] and [`Field::filename`] are reduced to a bare name: what
+//! follows the last `/` or `\`, without control characters or a leading drive
+//! letter, and `None` if only dots and spaces remain. That keeps a name from
+//! leaving the directory you join it to. It does not make it unique, stop it
+//! overwriting a file already there, or vouch for its extension (`.htaccess`
+//! and `CON` both pass), so prefer a name you generate. The value as sent is
+//! `untrusted_filename`.
+//!
 //! # Two parsers, and which one to reach for
 //!
 //! [`Multipart`] parses the already-buffered request body, so an upload through
@@ -78,8 +88,10 @@ const MAX_PARTS: usize = 256;
 pub struct Part {
     /// The `name` from `Content-Disposition`.
     pub name: String,
-    /// The `filename`, when the part is a file upload.
+    /// The `filename` as a safe basename: see the [module docs](self). `None`
+    /// for a part that is not a file, and for one with no usable name.
     pub filename: Option<String>,
+    raw_filename: Option<String>,
     /// The part's `Content-Type`, if it declared one.
     pub content_type: Option<String>,
     /// The part's raw content.
@@ -97,9 +109,18 @@ impl Part {
         Self {
             name: name.into(),
             filename: None,
+            raw_filename: None,
             content_type: None,
             bytes: bytes.into(),
         }
+    }
+
+    /// The `filename` exactly as the client sent it.
+    ///
+    /// **Untrusted**: it may hold `../`, an absolute path or control
+    /// characters. Never build a path or a header from it.
+    pub fn untrusted_filename(&self) -> Option<&str> {
+        self.raw_filename.as_deref()
     }
 
     /// The content as UTF-8, or `None` if it is not valid UTF-8.
@@ -127,11 +148,11 @@ impl Multipart {
         self.parts.iter().find(|p| p.name == name)
     }
 
-    /// The first part with this name that carries a filename.
+    /// The first part with this name that carries a filename, usable or not.
     pub fn file(&self, name: &str) -> Option<&Part> {
         self.parts
             .iter()
-            .find(|p| p.name == name && p.filename.is_some())
+            .find(|p| p.name == name && (p.filename.is_some() || p.raw_filename.is_some()))
     }
 
     /// The text of the first part with this name — the plain form field case.
@@ -391,7 +412,8 @@ fn push_part(parts: &mut Vec<Part>, chunk: &[u8]) -> Result<()> {
 
     parts.push(Part {
         name,
-        filename,
+        filename: filename.as_deref().and_then(safe_basename),
+        raw_filename: filename,
         content_type,
         bytes: Bytes::copy_from_slice(content),
     });
@@ -573,6 +595,7 @@ impl MultipartStream {
         let max_field_bytes = self.max_field_bytes;
         Ok(Some(Field {
             name,
+            safe_filename: filename.as_deref().and_then(safe_basename),
             filename,
             content_type,
             max_field_bytes,
@@ -808,6 +831,7 @@ impl FromCall for MultipartStream {
 pub struct Field<'a> {
     name: String,
     filename: Option<String>,
+    safe_filename: Option<String>,
     content_type: Option<String>,
     max_field_bytes: usize,
     parser: &'a mut MultipartStream,
@@ -817,7 +841,7 @@ impl std::fmt::Debug for Field<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Field")
             .field("name", &self.name)
-            .field("filename", &self.filename)
+            .field("filename", &self.filename())
             .field("content_type", &self.content_type)
             .finish_non_exhaustive()
     }
@@ -829,8 +853,17 @@ impl Field<'_> {
         &self.name
     }
 
-    /// The `filename`, when the part is a file upload.
+    /// The `filename` as a safe basename: see the [module docs](self). `None`
+    /// for a part that is not a file, and for one with no usable name.
     pub fn filename(&self) -> Option<&str> {
+        self.safe_filename.as_deref()
+    }
+
+    /// The `filename` exactly as the client sent it.
+    ///
+    /// **Untrusted**: it may hold `../`, an absolute path or control
+    /// characters. Never build a path or a header from it.
+    pub fn untrusted_filename(&self) -> Option<&str> {
         self.filename.as_deref()
     }
 
@@ -883,6 +916,19 @@ impl Field<'_> {
         String::from_utf8(raw.to_vec())
             .map_err(|_| Error::bad_request("multipart field is not valid UTF-8"))
     }
+}
+
+/// The last path component of `raw`, or `None` if nothing safe is left.
+fn safe_basename(raw: &str) -> Option<String> {
+    let last = raw.rsplit(['/', '\\']).next()?;
+    let clean: String = last.chars().filter(|c| !c.is_control()).collect();
+    let mut name = clean.as_str();
+    // `C:x` replaces the directory it is joined to on Windows.
+    while name.as_bytes().get(1) == Some(&b':') && name.as_bytes()[0].is_ascii_alphabetic() {
+        name = &name[2..];
+    }
+    // Windows drops trailing dots and spaces, so `.. ` is `..` there.
+    (!name.trim_end_matches(['.', ' ']).is_empty()).then(|| name.to_string())
 }
 
 /// Read a quoted parameter such as `name="x"` out of a header value.

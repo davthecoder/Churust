@@ -23,6 +23,15 @@
 //! assert!(res.header("set-cookie").is_some());
 //! # });
 //! ```
+//!
+//! # Defaults
+//!
+//! The cookie is `Secure` and lasts 24 hours from the last change to the
+//! session; [`CookieStore`] signs that deadline and refuses a cookie without
+//! one. **A browser will not send a `Secure` cookie back over plain `http`** (some
+//! make an exception for `localhost`), so for local development turn it off with
+//! [`Sessions::secure(false)`](Sessions::secure). Change the lifetime with
+//! [`Sessions::max_age`], or drop it with [`Sessions::without_max_age`].
 
 use crate::call::Call;
 use crate::cookie::Cookie;
@@ -32,6 +41,7 @@ use crate::pipeline::{Middleware, Next};
 use crate::response::{IntoResponse, Response};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// The session's contents, plus whether they changed.
@@ -134,6 +144,9 @@ impl FromCallParts for Session {
 /// implementor knows which key is spoken for.
 pub const SESSION_ID_KEY: &str = "__churust_sid";
 
+/// How long a session lasts unless told otherwise, in seconds.
+const DEFAULT_MAX_AGE: i64 = 24 * 60 * 60;
+
 /// Where session contents live between requests.
 ///
 /// Both operations are `async` because a store backed by server state has to
@@ -186,6 +199,18 @@ pub trait SessionStore: Send + Sync + 'static {
     fn with_session_max_age(&self, _secs: i64) -> Option<Box<dyn SessionStore>> {
         None
     }
+
+    /// The counterpart for [`Sessions::without_max_age`].
+    fn without_session_max_age(&self) -> Option<Box<dyn SessionStore>> {
+        None
+    }
+
+    /// The lifetime this store already enforces, which [`Sessions::with_store`]
+    /// gives the cookie's `Max-Age`: `Some(None)` for none at all. The default
+    /// states no preference, leaving 24 hours.
+    fn session_max_age(&self) -> Option<Option<i64>> {
+        None
+    }
 }
 
 /// Keeps the whole session in the cookie, signed with HMAC-SHA256 so a client
@@ -199,9 +224,10 @@ pub trait SessionStore: Send + Sync + 'static {
 /// - **The contents travel on every request.** This suits a user id and a flash
 ///   message, not a shopping cart.
 /// - **Expiry is carried inside the signature.** `Set-Cookie`'s `Max-Age` is
-///   only a hint to a well-behaved client; a copied cookie ignores it. When the
-///   session plugin sets a max age, the deadline is signed into the payload and
-///   checked on load, so a captured cookie stops working.
+///   only a hint to a well-behaved client; a copied cookie ignores it. The
+///   deadline (24 hours by default) is signed into the payload and checked on
+///   load, so a captured cookie stops working, and a payload without one is
+///   refused.
 /// - **There is still no revocation.** Logging out clears the client's copy,
 ///   but a copy taken beforehand stays valid until its deadline, because
 ///   nothing server-side records that it was withdrawn. A store backed by
@@ -233,15 +259,24 @@ impl CookieStore {
     pub fn new(key: impl Into<Vec<u8>>) -> Self {
         let key = key.into();
         assert!(!key.is_empty(), "the session signing key is empty");
-        Self { key, max_age: None }
+        Self {
+            key,
+            max_age: Some(DEFAULT_MAX_AGE),
+        }
     }
 
     /// Sign an expiry `secs` in the future into every cookie this store issues.
     ///
-    /// Set by [`Sessions::max_age`]; without it a cookie is valid for as long
-    /// as the signing key is.
+    /// Defaults to 24 hours; [`Sessions::max_age`] sets it too.
     pub fn with_max_age(mut self, secs: i64) -> Self {
         self.max_age = Some(secs);
+        self
+    }
+
+    /// Sign no expiry, and accept cookies that carry none. Such a cookie is
+    /// valid for as long as the signing key is.
+    pub fn without_max_age(mut self) -> Self {
+        self.max_age = None;
         self
     }
 
@@ -278,6 +313,16 @@ impl SessionStore for CookieStore {
         }))
     }
 
+    fn session_max_age(&self) -> Option<Option<i64>> {
+        Some(self.max_age)
+    }
+
+    fn without_session_max_age(&self) -> Option<Box<dyn SessionStore>> {
+        Some(Box::new(
+            CookieStore::new(self.key.clone()).without_max_age(),
+        ))
+    }
+
     async fn load(&self, raw: &str) -> Option<BTreeMap<String, String>> {
         let (sig, payload) = raw.split_once('.')?;
         // Constant-time so a forged signature cannot be refined byte by byte.
@@ -301,6 +346,8 @@ impl SessionStore for CookieStore {
             if Self::now_secs().is_some_and(|now| now >= expires_at) {
                 return None;
             }
+        } else if self.max_age.is_some() {
+            return None;
         }
         Some(out)
     }
@@ -321,7 +368,7 @@ impl SessionStore for CookieStore {
             .map(|(k, v)| format!("{}={}", esc(k), esc(v)))
             .collect();
         if let (Some(age), Some(now)) = (self.max_age, Self::now_secs()) {
-            pairs.push(format!("{}={}", esc(EXPIRY_KEY), now + age));
+            pairs.push(format!("{}={}", esc(EXPIRY_KEY), now.saturating_add(age)));
         }
         let payload = pairs.join("&");
         Ok(Some(format!("{}.{}", self.sign(&payload), payload)))
@@ -352,11 +399,12 @@ impl Sessions {
 
     /// Sessions kept wherever `store` puts them.
     pub fn with_store<S: SessionStore>(store: S) -> Self {
+        let max_age = store.session_max_age().unwrap_or(Some(DEFAULT_MAX_AGE));
         Self {
             store: Arc::new(store),
             cookie_name: "churust_session".into(),
-            secure: false,
-            max_age: None,
+            secure: true,
+            max_age,
         }
     }
 
@@ -366,25 +414,38 @@ impl Sessions {
         self
     }
 
-    /// Mark the cookie `Secure`. Turn this on in production.
+    /// Mark the cookie `Secure` (default `true`). Turn it off only for local
+    /// development over plain `http`.
     pub fn secure(mut self, yes: bool) -> Self {
         self.secure = yes;
         self
     }
 
-    /// Expire the session after `secs`.
+    /// Expire the session after `secs` (default 24 hours).
     ///
     /// This sets `Max-Age` on the cookie *and*, for the built-in cookie store,
     /// signs the deadline into the payload. `Max-Age` alone is only a hint to a
     /// well-behaved client, so a copied cookie would otherwise stay valid
     /// forever; the signed deadline is what actually stops replay.
     ///
-    /// A custom [`SessionStore`] owns its own expiry policy and is untouched.
+    /// A custom [`SessionStore`] owns its own expiry policy and is untouched,
+    /// but the cookie's `Max-Age` still applies to it.
     pub fn max_age(mut self, secs: i64) -> Self {
         self.max_age = Some(secs);
         // Ask the store to adopt the deadline. A client-side store must sign it
         // in to enforce it; a server-side store declines and manages its own.
         if let Some(updated) = self.store.with_session_max_age(secs) {
+            self.store = Arc::from(updated);
+        }
+        self
+    }
+
+    /// Issue a cookie the browser drops when it closes, with no signed
+    /// deadline. A copy of a [`CookieStore`] cookie then works until the key
+    /// changes.
+    pub fn without_max_age(mut self) -> Self {
+        self.max_age = None;
+        if let Some(updated) = self.store.without_session_max_age() {
             self.store = Arc::from(updated);
         }
         self
@@ -420,13 +481,14 @@ impl Middleware for SessionMiddleware {
 
         let session = Session::from_map(loaded);
         call.insert(session.clone());
+        let panicked = call.watch_panic();
 
         let mut res = next.run(call).await;
 
         // Only re-issue when something changed: rewriting an unchanged cookie
         // on every response is noise, and it would extend the expiry of a
         // session the visitor is not actually using.
-        if session.changed() {
+        if session.changed() && !panicked.load(Ordering::Acquire) {
             match self
                 .store
                 .store(&session.snapshot(), arrived_with.as_deref())

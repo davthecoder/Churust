@@ -159,7 +159,13 @@ async fn request_head_with_headers(
     // only finishes when the connection does, so it runs alongside.
     let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
 
-    let uri: http::Uri = format!("https://localhost{path}").parse().unwrap();
+    // A full URI is sent as is, for tests that choose the `:authority`.
+    let uri: http::Uri = match path.starts_with("https://") {
+        true => path.to_string(),
+        false => format!("https://localhost{path}"),
+    }
+    .parse()
+    .unwrap();
     let mut builder = http::Request::builder().method(method).uri(uri);
     for (name, value) in headers {
         builder = builder.header(*name, *value);
@@ -290,6 +296,17 @@ async fn the_target_host_reaches_the_handler_over_h3() {
 /// the ordinary virtual-host arrangement. With no authority to match on, the
 /// guard failed and the fallback answered — the wrong tenant's handler, with a
 /// `200`.
+#[tokio::test]
+async fn a_malformed_authority_is_refused_over_h3() {
+    let cert = self_signed();
+    let addr = serve(app(), &cert).await;
+    let uri = "https://evil.com@localhost/hello";
+
+    let (status, _) = request(addr, &cert, http::Method::GET, uri, None).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn a_host_guarded_route_wins_over_its_fallback_on_h3() {
     let cert = self_signed();

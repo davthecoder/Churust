@@ -10,8 +10,12 @@
 use crate::call::Call;
 use crate::response::Response;
 use async_trait::async_trait;
+use futures_util::FutureExt;
+use http::StatusCode;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// The ordered insertion points for middleware (Ktor-style).
@@ -182,10 +186,54 @@ impl Next {
                 // costs no allocation at all in the ordinary case — the future
                 // is part of this one.
                 Terminal::App(inner) => inner.dispatch(call).await,
-                Terminal::Endpoint(_, ep) => ep(call).await,
+                Terminal::Endpoint(_, ep) => {
+                    let (method, uri) = (call.method().clone(), call.uri().clone());
+                    let flag = call.panic_flag();
+                    catch_handler_panic(flag, &method, &uri, async move { ep(call).await }).await
+                }
             },
         }
     }
+}
+
+/// Run `fut`, turning a panic into `Err(500)`.
+///
+/// Used where a handler is called, so the `500` returns through the middleware
+/// like any other error, and once around the whole pipeline for a panic in the
+/// middleware itself. The panic message is not logged here: it can carry request
+/// data.
+pub(crate) async fn catch_panic(
+    method: &http::Method,
+    uri: &http::Uri,
+    fut: impl Future<Output = Response>,
+) -> Result<Response, StatusCode> {
+    AssertUnwindSafe(fut).catch_unwind().await.map_err(|_| {
+        tracing::error!(%method, path = uri.path(), "panic while handling a request");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+/// [`catch_panic`] at a terminal: the `500` travels back out through the
+/// middleware, so raise `flag` to stop any of it committing the request's work.
+pub(crate) async fn catch_handler_panic(
+    flag: Option<Arc<AtomicBool>>,
+    method: &http::Method,
+    uri: &http::Uri,
+    fut: impl Future<Output = Response>,
+) -> Response {
+    catch_panic(method, uri, fut)
+        .await
+        .unwrap_or_else(|status| {
+            if let Some(flag) = flag {
+                flag.store(true, Ordering::Release);
+            }
+            status_response(status)
+        })
+}
+
+/// The plain response for a status that has no handler output to go with it.
+pub(crate) fn status_response(status: StatusCode) -> Response {
+    Response::text(status.canonical_reason().unwrap_or_default()).with_status(status)
 }
 
 /// An empty middleware chain, for the terminals that have none.

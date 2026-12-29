@@ -198,11 +198,20 @@ pub fn secure_compare(a: impl AsRef<[u8]>, b: impl AsRef<[u8]>) -> bool {
     diff == 0
 }
 
+/// The `rustls` this build uses, so that a
+/// [`tls_config`](AppBuilder::tls_config) is made with the matching version.
+#[cfg(feature = "tls")]
+pub use rustls;
+
 #[cfg(feature = "tls")]
 mod pem;
 
 #[cfg(feature = "tls")]
 mod tls;
+
+#[cfg(all(doctest, feature = "tls"))]
+#[doc = include_str!("../../book/src/plugins/tls.md")]
+struct TlsBookExamples;
 
 /// HTTP/3 over QUIC (feature `http3`).
 #[cfg(feature = "http3")]

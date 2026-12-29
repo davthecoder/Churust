@@ -31,6 +31,9 @@
 //! call disagreeing with the handler it is about to reach. Header and URI
 //! rewrites *are* carried back.
 //!
+//! **A layer sees the canonical path** ([`Call::path`](crate::Call::path)) in
+//! its request URI. The call keeps the URI as sent unless a layer rewrites it.
+//!
 //! **A `Service` error becomes a `500`.** This keeps Churust's invariant that a
 //! response is always produced, without importing axum's tax for it: axum
 //! requires every composed service to have `Error = Infallible`, which is a
@@ -68,6 +71,24 @@ tokio::task_local! {
     /// at install time, so a stateful layer keeps its state across requests
     /// instead of being rebuilt per call.
     static IN_FLIGHT: std::cell::RefCell<Option<(Call, Next)>>;
+}
+
+/// The URI a layer sees: the call's, with [`Call::path`] as its path, since a
+/// layer can only check a path on the URI.
+///
+/// `None` if respelling the path outgrows what a URI may hold.
+fn canonical_uri(call: &Call) -> Option<http::Uri> {
+    let uri = call.uri();
+    if call.path() == uri.path() {
+        return Some(uri.clone());
+    }
+    let target = match uri.query() {
+        Some(q) => format!("{}?{q}", call.path()),
+        None => call.path().to_string(),
+    };
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(target.parse().ok()?);
+    http::Uri::from_parts(parts).ok()
 }
 
 /// The innermost service: hands the request back to the Churust pipeline.
@@ -127,7 +148,10 @@ impl Service<http::Request<Body>> for NextService {
             // already happened by this point, so changing it here would leave
             // the call disagreeing with the handler it is about to reach.
             *call.headers_mut() = req.headers().clone();
-            call.set_uri(req.uri().clone());
+            // Only a rewrite replaces the URI: the call keeps the one sent.
+            if Some(req.uri()) != canonical_uri(&call).as_ref() {
+                call.set_uri(req.uri().clone());
+            }
             let res = next.run(call).await;
             let mut out = http::Response::builder().status(res.status);
             if let Some(h) = out.headers_mut() {
@@ -193,10 +217,15 @@ where
             Err(poisoned) => poisoned.into_inner().clone(),
         };
 
+        // Never the URI as sent: the layer may be what checks the path.
+        let Some(uri) = canonical_uri(&call) else {
+            return Response::text("URI Too Long").with_status(http::StatusCode::URI_TOO_LONG);
+        };
+
         let req = {
             let mut b = http::Request::builder()
                 .method(call.method().clone())
-                .uri(call.uri().clone());
+                .uri(uri);
             if let Some(h) = b.headers_mut() {
                 *h = call.headers().clone();
             }

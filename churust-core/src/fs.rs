@@ -134,7 +134,8 @@ impl StaticFiles {
         // literal encoded slash is not servable. That is an accepted
         // limitation, and 404 rather than 400 so the response does not reveal
         // whether the path would have resolved.
-        let raw = call.path().to_ascii_lowercase();
+        // Read off the URI: `path()` spells a raw `\\` as `%5C`.
+        let raw = call.uri().path().to_ascii_lowercase();
         if raw.contains("%2f") || raw.contains("%5c") {
             return Err(Error::not_found("not found"));
         }

@@ -17,6 +17,14 @@ churust = { version = "0.7", features = ["multipart"] }
 
 Both parse `multipart/form-data`. Prefer the streaming API for large uploads.
 
+## Filenames are untrusted
+
+`Part::filename` (a field) and `Field::filename()` give a bare name: no
+directories, no control characters, `None` if nothing usable remains. It can
+still collide with an existing file or carry any extension, so prefer a name you
+generate. `untrusted_filename()` returns what the client sent; never build a
+path from it.
+
 ## Body size still applies
 
 Streaming changed what an upload **costs in memory**, not what it is **allowed

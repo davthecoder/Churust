@@ -30,6 +30,15 @@ pub(crate) fn decode_path_segment(raw: &str) -> Option<std::borrow::Cow<'_, str>
         return Some(std::borrow::Cow::Borrowed(raw));
     }
 
+    // Reject rather than replace. U+FFFD would map distinct byte sequences onto
+    // the same string, and that string then feeds a path-safety decision.
+    String::from_utf8(decode_bytes(raw)?)
+        .ok()
+        .map(std::borrow::Cow::Owned)
+}
+
+/// One pass of percent-decoding; `None` for a malformed escape.
+fn decode_bytes(raw: &str) -> Option<Vec<u8>> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -48,10 +57,52 @@ pub(crate) fn decode_path_segment(raw: &str) -> Option<std::borrow::Cow<'_, str>
             i += 1;
         }
     }
+    Some(out)
+}
 
-    // Reject rather than replace. U+FFFD would map distinct byte sequences onto
-    // the same string, and that string then feeds a path-safety decision.
-    String::from_utf8(out).ok().map(std::borrow::Cow::Owned)
+/// Whether RFC 3986 lets `b` appear in a path segment without being escaped.
+pub(crate) fn is_literal(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b)
+}
+
+/// The one spelling of a segment's bytes: what may appear as is does,
+/// everything else is escaped in upper-case hex.
+pub(crate) fn spell(segment: &[u8]) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment {
+        if is_literal(b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// What [`Call::path`](crate::Call::path) reports for `path`, or `None` if that
+/// is `path` itself. A segment with a malformed escape is left as sent; routing
+/// answers it `400`.
+pub(crate) fn normalise(path: &str) -> Option<String> {
+    if !path.contains("//") && path.bytes().all(|b| b == b'/' || is_literal(b)) {
+        return None;
+    }
+    let trailing = path.ends_with('/');
+    let mut out = String::with_capacity(path.len());
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        match decode_bytes(segment) {
+            Some(bytes) => out.push_str(&spell(&bytes)),
+            None => out.push_str(segment),
+        }
+    }
+    if trailing || out.is_empty() {
+        out.push('/');
+    }
+    // `OPTIONS *` has no leading slash to begin with.
+    if !path.starts_with('/') {
+        out.remove(0);
+    }
+    (out != path).then_some(out)
 }
 
 /// What to do when a request path is a non-canonical spelling of a route.
@@ -116,13 +167,9 @@ pub enum PathPolicy {
     /// alias-shaped links has somewhere to stand while it fixes them. It
     /// creates URL aliases by design; prefer `Strict` or `Redirect`.
     ///
-    /// The collapsing happens in the router, for *matching* only: the URI is
-    /// not rewritten, so `call.path()` still reports the spelling the client
-    /// sent — `//admin/secret`, not `/admin/secret` — in middleware and in the
-    /// handler alike. That is what makes the prefix-check bypass above live
-    /// under this policy and only under this policy. Under `Strict` and
-    /// `Redirect` a middleware also sees the raw spelling, but the request is
-    /// refused or redirected before any handler runs, so nothing is served.
+    /// The URI is not rewritten, so [`Call::uri`](crate::Call::uri) keeps the
+    /// spelling the client sent. [`Call::path`](crate::Call::path) is canonical
+    /// under every policy, so check prefixes against that, never the URI.
     Collapse,
 }
 

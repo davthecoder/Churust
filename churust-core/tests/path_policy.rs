@@ -165,10 +165,7 @@ async fn a_refused_alias_is_an_ordinary_response_on_the_way_out() {
     // premise is that it renders *any* `4xx`, including the `404` for an
     // unmatched path — would never see it.
     //
-    // The cost of that placement is that middleware runs first and observes the
-    // raw, un-collapsed spelling. It is not a bypass under `Strict` or
-    // `Redirect`: whatever a prefix-keyed middleware decides, the endpoint
-    // still replaces the response, so nothing is served.
+    // Middleware runs first, and reads the canonical spelling.
     let app = Churust::server()
         .on_error(|status, call| {
             (status == StatusCode::NOT_FOUND)
@@ -182,7 +179,7 @@ async fn a_refused_alias_is_an_ordinary_response_on_the_way_out() {
     let res = TestClient::new(app).get("//admin/secret").send().await;
     assert_eq!(
         res.text(),
-        "refused //admin/secret",
+        "refused /admin/secret",
         "the alias refusal never reached the on_error renderer"
     );
     assert_eq!(
@@ -193,29 +190,20 @@ async fn a_refused_alias_is_an_ordinary_response_on_the_way_out() {
 }
 
 #[tokio::test]
-async fn collapse_hands_the_raw_spelling_to_middleware_and_handlers() {
-    // `Collapse` collapses for *matching* only; it does not rewrite the URI.
-    // So `call.path()` is the spelling the client sent, in middleware and in
-    // the handler alike, and a prefix check keyed on it is bypassable — which
-    // is the documented hazard of opting into aliases, and the reason
-    // `Collapse` exists only as a migration step.
+async fn collapse_keeps_the_uri_and_canonicalises_the_path() {
+    // A prefix check on `path()` holds even where aliases are served.
     let app = Churust::server()
         .path_policy(PathPolicy::Collapse)
         .routing(|r| {
-            r.get(
-                "/admin/secret",
-                |c: Call| async move { c.path().to_string() },
-            );
+            r.get("/admin/secret", |c: Call| async move {
+                format!("{} {}", c.path(), c.uri().path())
+            });
         })
         .build();
 
     let res = TestClient::new(app).get("//admin/secret").send().await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(
-        res.text(),
-        "//admin/secret",
-        "Collapse rewrote the URI; the docs promise it does not"
-    );
+    assert_eq!(res.text(), "/admin/secret //admin/secret");
 }
 
 #[tokio::test]

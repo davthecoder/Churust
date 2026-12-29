@@ -28,6 +28,24 @@ r.get("/echo", |ws: WebSocketUpgrade| async move {
 });
 ```
 
+## Origin check
+
+A browser sends the visitor's cookies with a WebSocket handshake from any site,
+so a handshake with an `Origin` that is not the request's own gets
+**`403 Forbidden`**. Host and port are compared with the URI authority, else
+`Host`; a port left out is the origin scheme's default (`80` or `443`). The
+scheme itself is not compared, so a TLS-terminating proxy works, as long as it
+preserves `Host`. Requests without `Origin` (non-browser clients) are accepted:
+authenticate them.
+
+To accept other origins, each compared by scheme, host and port:
+
+```rust
+use churust::ws::AllowedOrigins;
+
+Churust::server().state(AllowedOrigins::new(["https://app.example.com"]));
+```
+
 ## Broadcast room
 
 Hold a `broadcast` channel in app state and `select!` between socket reads and

@@ -250,6 +250,8 @@ pub struct Router {
     /// was spelled, and anything reading this wants the spelling the
     /// application actually wrote.
     inventory: Vec<(Method, String)>,
+    /// Some route was registered with a trailing slash.
+    slash_routes: bool,
 }
 
 impl Router {
@@ -295,6 +297,7 @@ impl Router {
         // Recorded before the trie insert, which may panic on a duplicate or a
         // misplaced wildcard. A router that panicked is not going to be read.
         self.inventory.push((method.clone(), pattern.to_string()));
+        self.slash_routes |= pattern.len() > 1 && pattern.ends_with('/');
 
         let mut node = &mut self.root;
         let segments: Vec<&str> = split_segments(pattern);
@@ -490,6 +493,44 @@ impl Router {
         }
     }
 
+    /// Whether any route was registered with a trailing slash.
+    pub(crate) fn has_slash_routes(&self) -> bool {
+        self.slash_routes
+    }
+
+    /// Whether the route serving `path` was registered with a trailing slash, or
+    /// `None` if it is a wildcard or nothing serves it.
+    pub(crate) fn served_slash(
+        &self,
+        method: &Method,
+        path: &str,
+        call: &crate::call::Call,
+    ) -> Option<bool> {
+        let decoded = decode_segments(path)?;
+        let exact = |method: &Method, guarded: bool| {
+            let mut params = crate::call::Params::new();
+            Self::walk_matching(&self.root, &decoded, 0, &mut params, &mut |node, _| {
+                if guarded {
+                    node.handlers.candidate(method, call)
+                } else {
+                    node.handlers.0.get(method)?.first()
+                }
+                .map(|c| c.slash)
+            })
+        };
+        // `HEAD` is served by the `GET` route when it has none of its own.
+        let get = (method == Method::HEAD).then_some(&Method::GET);
+        let methods = || std::iter::once(method).chain(get);
+        if let Some(slash) = methods().find_map(|m| exact(m, true)) {
+            return Some(slash);
+        }
+        if methods().any(|m| Self::wildcard_candidate(&self.root, &decoded, m, call).is_some()) {
+            return None;
+        }
+        // A guard may pass only after middleware has run.
+        methods().find_map(|m| exact(m, false))
+    }
+
     /// `path` with every literal segment of the route that serves it respelled
     /// the one accepted way, or `None` if they all already are.
     ///
@@ -505,7 +546,10 @@ impl Router {
         call: &crate::call::Call,
     ) -> Option<String> {
         // Nothing to respell unless some byte is escaped, or ought to be.
-        if path.bytes().all(|b| b == b'/' || is_literal(b)) {
+        if path
+            .bytes()
+            .all(|b| b == b'/' || crate::path::is_literal(b))
+        {
             return None;
         }
         let decoded = decode_segments(path)?;
@@ -539,7 +583,7 @@ impl Router {
                         raw.into()
                     }
                     Some(seg) => {
-                        let spelling = spell(seg);
+                        let spelling = crate::path::spell(seg.as_bytes());
                         changed |= spelling != raw;
                         spelling.into()
                     }
@@ -1006,25 +1050,6 @@ impl crate::handler::Handler for ScopedHandler {
 /// separator forges a segment, and `..` in `root.join(tail)` leaves the root.
 fn unfit_for_tail(segment: &str) -> bool {
     segment.contains('/') || segment.contains('\\') || segment == "." || segment == ".."
-}
-
-/// Whether RFC 3986 lets `b` appear in a path segment without being escaped.
-fn is_literal(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b)
-}
-
-/// The one accepted spelling of a literal segment: what may appear as is does,
-/// everything else is escaped in upper-case hex, as browsers send it.
-fn spell(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for b in segment.bytes() {
-        if is_literal(b) {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 fn split_segments(path: &str) -> Vec<&str> {

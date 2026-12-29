@@ -350,7 +350,9 @@ $ curl -X POST localhost:8080/notes -H 'authorization: Bearer admin-token' \
 
 Opt in with `features = ["ws"]`. A handler takes the `WebSocketUpgrade`
 extractor and calls `on_upgrade` to switch the request into a bidirectional
-socket (a plain GET to the route is rejected with `426 Upgrade Required`):
+socket (a plain GET to the route is rejected with `426 Upgrade Required`, and a
+browser handshake from another origin with `403 Forbidden` unless listed in
+`ws::AllowedOrigins`):
 
 ```rust
 use churust::prelude::*;

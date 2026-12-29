@@ -232,8 +232,8 @@ mod expiry {
 
     #[tokio::test]
     async fn without_a_max_age_a_cookie_does_not_expire() {
-        // Unchanged behaviour when no deadline was asked for.
-        let store = CookieStore::new(b"k".to_vec());
+        // Only when asked for: the default is a day.
+        let store = CookieStore::new(b"k".to_vec()).without_max_age();
         let raw = store.store(&data(), None).await.unwrap().unwrap();
         assert!(store.load(&raw).await.is_some());
     }
@@ -324,4 +324,93 @@ mod revocation {
 #[should_panic(expected = "signing key")]
 fn an_empty_signing_key_is_refused() {
     let _ = Sessions::cookie("");
+}
+
+mod defaults {
+    use super::{app, session_cookie};
+    use churust_core::session::{CookieStore, SessionStore};
+    use churust_core::{Churust, Session, Sessions, TestClient};
+    use std::collections::BTreeMap;
+
+    async fn set_cookie(sessions: Sessions) -> String {
+        let app = Churust::server()
+            .install(sessions)
+            .routing(|r| {
+                r.get("/", |s: Session| async move {
+                    s.set("user", "ana");
+                    ""
+                });
+            })
+            .build();
+        let res = TestClient::new(app).get("/").send().await;
+        res.header("set-cookie").unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_cookie_is_secure_and_lasts_a_day() {
+        let c = set_cookie(Sessions::cookie("k")).await;
+        assert!(c.contains("; Secure"), "{c}");
+        assert!(c.contains("; Max-Age=86400"), "{c}");
+        assert!(c.contains("__churust_exp="), "{c}");
+    }
+
+    #[tokio::test]
+    async fn both_defaults_can_be_turned_off() {
+        let c = set_cookie(Sessions::cookie("k").secure(false).without_max_age()).await;
+        assert!(!c.contains("Secure"), "{c}");
+        assert!(!c.contains("Max-Age"), "{c}");
+        assert!(!c.contains("__churust_exp"), "{c}");
+    }
+
+    #[tokio::test]
+    async fn a_payload_without_an_expiry_is_refused() {
+        let eternal = CookieStore::new(b"k".to_vec()).without_max_age();
+        let raw = eternal
+            .store(&BTreeMap::new(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(eternal.load(&raw).await.is_some());
+        assert!(CookieStore::new(b"k".to_vec()).load(&raw).await.is_none());
+        assert!(CookieStore::new(b"k".to_vec())
+            .with_max_age(60)
+            .load(&raw)
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn an_issued_cookie_still_loads() {
+        let client = TestClient::new(app());
+        let cookie = session_cookie(&client.get("/bump").send().await);
+        let res = client.get("/peek").header("cookie", &cookie).send().await;
+        assert_eq!(res.text(), "1");
+    }
+}
+
+#[tokio::test]
+async fn the_cookie_lives_as_long_as_the_store_signs_for() {
+    use churust_core::CookieStore;
+    for (store, expected) in [
+        (
+            CookieStore::new("k").with_max_age(604800),
+            Some("Max-Age=604800"),
+        ),
+        (CookieStore::new("k").without_max_age(), None),
+        (CookieStore::new("k"), Some("Max-Age=86400")),
+    ] {
+        let app = Churust::server()
+            .install(Sessions::with_store(store))
+            .routing(|r| {
+                r.get("/", |s: Session| async move {
+                    s.set("a", "b");
+                    "ok"
+                });
+            })
+            .build();
+        let res = TestClient::new(app).get("/").send().await;
+        let cookie = res.header("set-cookie").unwrap();
+        let age = cookie.split("; ").find(|part| part.starts_with("Max-Age="));
+        assert_eq!(age, expected, "{cookie}");
+    }
 }

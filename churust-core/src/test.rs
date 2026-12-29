@@ -184,9 +184,9 @@ impl<'c> TestRequest<'c> {
             let deadline = crate::run::deadline(timeout_ms);
             let owned = app.clone();
             let process = async move {
-                owned
+                Ok(owned
                     .process(self.method, uri, self.headers, self.body)
-                    .await
+                    .await)
             };
             crate::run::run(process, deadline, ())
                 .await

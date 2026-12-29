@@ -35,6 +35,12 @@ let store = RedisStore::from_client(client)
 | `.prefix(...)` | Key prefix in Redis |
 | `.sliding(bool)` | Sliding expiration on activity |
 
+`Sessions` marks the cookie `Secure` and gives it a 24-hour `Max-Age`, counted
+from the last change, even while `sliding` keeps the record alive. Change it with
+`Sessions::max_age`; for local plain-`http` development use
+`Sessions::secure(false)`. Neither sets an absolute lifetime on the record: with
+`sliding`, a copied identifier stays valid for as long as it is used.
+
 Wire the store into your session / login configuration as documented on
 docs.rs for the version you ship.
 

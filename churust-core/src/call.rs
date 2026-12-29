@@ -5,6 +5,7 @@ use crate::response::Response;
 use crate::state::StateMap;
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, Uri};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 /// Captured path parameters, in the order the route captured them.
 ///
@@ -164,6 +165,8 @@ fn empty_state() -> &'static StateMap {
 pub struct Call {
     method: Method,
     uri: Uri,
+    /// The canonical path, where it differs from the URI's.
+    path: Option<String>,
     headers: HeaderMap,
     params: Params,
     body: RequestBody,
@@ -179,6 +182,9 @@ pub struct Call {
     /// could hold directly.
     peer: Option<std::net::SocketAddr>,
     extensions: http::Extensions,
+    /// Raised when a panic is turned into this request's response, for the
+    /// middleware that must then commit nothing.
+    panicked: Option<Arc<AtomicBool>>,
 }
 
 impl Call {
@@ -190,7 +196,9 @@ impl Call {
     /// a large one incrementally — see [`Call::body_stream`].
     pub fn new(method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Self {
         Self {
+            panicked: None,
             method,
+            path: crate::path::normalise(uri.path()),
             uri,
             headers,
             params: Params::new(),
@@ -215,13 +223,58 @@ impl Call {
     pub fn method(&self) -> &Method {
         &self.method
     }
-    /// The full request URI (path, query, and any authority).
+    /// The full request URI (path, query, and any authority), as sent.
+    ///
+    /// Its path can be spelled many ways for one resource. **Authorize on
+    /// [`path`](Call::path), never on this.** Use this where the exact request
+    /// target matters, such as verifying a signature over it.
     pub fn uri(&self) -> &Uri {
         &self.uri
     }
-    /// The request path, without the query string (e.g. `/users/42`).
+    /// The request path in its canonical spelling, without the query string.
+    ///
+    /// Every spelling of one path gives the same string: repeated slashes are
+    /// collapsed; `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @` appear as
+    /// themselves; every other byte is `%XX` in upper-case hex, so `/`, `\` and
+    /// `%` inside a segment stay `%2F`, `%5C` and `%25`. Decoding happens once.
+    /// The trailing slash is that of the route serving the request, or the
+    /// request's own for a wildcard route or none. Write the literals you
+    /// compare against in the same form: `/@me`, `/caf%C3%A9`, `/a%20b`.
+    ///
+    /// ```
+    /// use churust_core::Call;
+    /// use bytes::Bytes;
+    /// use http::{HeaderMap, Method};
+    ///
+    /// let uri = "/files/%40internal/caf%c3%a9".parse().unwrap();
+    /// let call = Call::new(Method::GET, uri, HeaderMap::new(), Bytes::new());
+    /// assert_eq!(call.path(), "/files/@internal/caf%C3%A9");
+    /// ```
     pub fn path(&self) -> &str {
-        self.uri.path()
+        self.path.as_deref().unwrap_or(self.uri.path())
+    }
+
+    /// Give [`path`](Call::path) the trailing slash of the route that serves it.
+    pub(crate) fn set_trailing_slash(&mut self, slash: bool) {
+        let path = self.path();
+        if path.len() <= 1 || path.ends_with('/') == slash {
+            return;
+        }
+        self.path = Some(if slash {
+            format!("{path}/")
+        } else {
+            path.trim_end_matches('/').to_string()
+        });
+    }
+
+    /// The flag a terminal raises if the rest of the chain panics.
+    pub(crate) fn watch_panic(&mut self) -> Arc<AtomicBool> {
+        self.panicked.get_or_insert_with(Default::default).clone()
+    }
+
+    /// The flag, if any layer asked for one.
+    pub(crate) fn panic_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.panicked.clone()
     }
     /// The full request header map.
     pub fn headers(&self) -> &HeaderMap {
@@ -242,6 +295,10 @@ impl Call {
     /// field beside `:authority`, or an HTTP/1.1 absolute-form target, where
     /// `Host` is still mandatory — the authority wins, as RFC 9113 §8.3.1 and
     /// RFC 9112 §3.2.2 both require.
+    ///
+    /// `None` for a malformed value. A request carrying one is answered `400`
+    /// before middleware runs: the accepted form is a registered name, IPv4
+    /// address or bracketed IPv6 address, with an optional numeric port.
     ///
     /// ```
     /// use churust_core::Call;
@@ -289,19 +346,32 @@ impl Call {
             .authority()
             .map(|a| a.as_str().to_string())
             .or_else(|| self.header(http::header::HOST.as_str()).map(str::to_string))?;
-        // Strip any userinfo first.
-        let after_at = raw.rsplit('@').next().unwrap_or(&raw);
+        if !is_host_and_port(raw.as_bytes()) {
+            return None;
+        }
         // An IPv6 literal is bracketed and full of colons, so the port cannot
         // be found by splitting on `:` — that yielded `"[2001"` and made every
         // host comparison fail for v6. The brackets are authority syntax, so
         // they come off with the port.
-        let host = match after_at.strip_prefix('[') {
+        let host = match raw.strip_prefix('[') {
             Some(rest) => rest.split(']').next().unwrap_or(rest),
-            None => after_at.split(':').next().unwrap_or(after_at),
+            None => raw.split(':').next().unwrap_or(&raw),
         };
         // `example.com.` is the same host, fully qualified.
         let host = host.strip_suffix('.').unwrap_or(host);
         (!host.is_empty()).then(|| host.to_string())
+    }
+
+    /// Whether the URI authority and every `Host` field are well formed.
+    pub(crate) fn has_valid_host(&self) -> bool {
+        self.uri
+            .authority()
+            .is_none_or(|a| is_host_and_port(a.as_str().as_bytes()))
+            && self
+                .headers
+                .get_all(http::header::HOST)
+                .iter()
+                .all(|v| is_host_and_port(v.as_bytes()))
     }
 
     /// Replace the request URI.
@@ -311,6 +381,7 @@ impl Call {
     /// runs, so this changes what handlers and extractors *read*, not which
     /// handler was selected.
     pub fn set_uri(&mut self, uri: Uri) {
+        self.path = crate::path::normalise(uri.path());
         self.uri = uri;
     }
 
@@ -443,6 +514,8 @@ impl Call {
         c.state = self.state.clone();
         c.peer = self.peer;
         c.extensions = self.extensions.clone();
+        c.path = self.path.clone();
+        c.panicked = self.panicked.clone();
         c
     }
 
@@ -454,12 +527,14 @@ impl Call {
     /// and deliberately not the body, which has usually been consumed by then
     /// and would be misleading to hand back.
     pub(crate) fn snapshot_for_error(&self) -> Call {
-        Call::new(
+        let mut c = Call::new(
             self.method.clone(),
             self.uri.clone(),
             self.headers.clone(),
             Bytes::new(),
-        )
+        );
+        c.path = self.path.clone();
+        c
     }
 
     /// Merge externally-built extensions into this call (used by the engine to
@@ -884,6 +959,45 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `uri-host [ ":" port ]` (RFC 9110 §7.2): no userinfo, no IPv6 zone.
+pub(crate) fn is_host_and_port(value: &[u8]) -> bool {
+    let Ok(value) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let port = match value.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, port)) if ip.parse::<std::net::Ipv6Addr>().is_ok() => port,
+            _ => return false,
+        },
+        None => {
+            let (name, port) = value.split_at(value.find(':').unwrap_or(value.len()));
+            if name.is_empty() || !is_reg_name(name) {
+                return false;
+            }
+            port
+        }
+    };
+    port.is_empty()
+        || port.strip_prefix(':').is_some_and(|p| {
+            p.bytes().all(|b| b.is_ascii_digit()) && (p.is_empty() || p.parse::<u16>().is_ok())
+        })
+}
+
+/// RFC 3986 `reg-name`, which also covers IPv4.
+fn is_reg_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    while let Some(b) = bytes.next() {
+        let ok = match b {
+            b'%' => (0..2).all(|_| bytes.next().is_some_and(|h| h.is_ascii_hexdigit())),
+            _ => b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&b),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

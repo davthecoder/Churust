@@ -9,7 +9,7 @@
 use crate::app::App;
 use crate::body::Body;
 #[cfg(feature = "tls")]
-use crate::tls::acceptor_from_pem;
+use crate::tls::acceptor as tls_acceptor_for;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http_body_util::{
@@ -214,10 +214,7 @@ where
     tokio::pin!(shutdown);
 
     #[cfg(feature = "tls")]
-    let tls_acceptor = match &app.config().tls {
-        Some(t) => Some(acceptor_from_pem(&t.cert, &t.key)?),
-        None => None,
-    };
+    let tls_acceptor = tls_acceptor_for(&app)?;
 
     loop {
         // Waiting for a slot and accepting are one cancellable step, raced
@@ -319,6 +316,9 @@ where
         }
     }
 
+    // Closed first, so a new client is refused instead of being queued in the
+    // backlog for the whole drain and then reset.
+    drop(listener);
     drain.wait(shutdown_timeout_ms).await;
     Ok(())
 }
@@ -1334,9 +1334,7 @@ where
     // failure can only end that worker. Load it once here, where it can still
     // stop the server.
     #[cfg(feature = "tls")]
-    if let Some(t) = &app.config().tls {
-        acceptor_from_pem(&t.cert, &t.key)?;
-    }
+    tls_acceptor_for(&app)?;
 
     let (stop, _) = tokio::sync::broadcast::channel::<()>(1);
     let mut handles = Vec::with_capacity(workers * addrs.len());
@@ -1353,8 +1351,13 @@ where
         std::task::Poll::Ready(shutdown.as_mut().poll(cx).is_ready())
     }));
 
-    for addr in &addrs {
-        for listener in reuseport_listeners(*addr, backlog, workers)? {
+    let listeners = addrs
+        .iter()
+        .map(|addr| reuseport_listeners(*addr, backlog, workers))
+        .collect::<std::io::Result<Vec<_>>>()?;
+
+    {
+        for listener in listeners.into_iter().flatten() {
             let app = app.replica();
             let limits = limits.clone();
             let mut rx = stop.subscribe();
@@ -1434,10 +1437,7 @@ where
     // discovered per connection. Cloning a `TlsAcceptor` is an `Arc` clone, so
     // each worker holding one costs nothing.
     #[cfg(feature = "tls")]
-    let tls_acceptor = match &app.config().tls {
-        Some(t) => Some(acceptor_from_pem(&t.cert, &t.key)?),
-        None => None,
-    };
+    let tls_acceptor = tls_acceptor_for(&app)?;
 
     // One handoff queue per worker. Unbounded because the thing that bounds
     // admission is the connection semaphore below, which is taken *before* the
@@ -1546,27 +1546,47 @@ where
 /// build measured because eleven never received a connection. Those platforms
 /// keep the central acceptor, which behaves the same everywhere at the cost of
 /// the handoff.
+///
+/// The port is taken the ordinary way first: the first socket listens *without*
+/// `SO_REUSEPORT`, so another server already there, or arriving now, gets
+/// `AddrInUse`. The option is switched on only once that socket is listening,
+/// which lets this server's other workers join it. A process of the same user
+/// that sets `SO_REUSEPORT` itself can still join, by its own choice.
 #[cfg(target_os = "linux")]
 fn reuseport_listeners(
     addr: SocketAddr,
     backlog: u32,
     n: usize,
 ) -> std::io::Result<Vec<std::net::TcpListener>> {
-    (0..n)
-        .map(|_| {
-            let domain = match addr {
-                SocketAddr::V4(_) => socket2::Domain::IPV4,
-                SocketAddr::V6(_) => socket2::Domain::IPV6,
-            };
-            let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
-            socket.set_reuse_address(true)?;
-            socket.set_reuse_port(true)?;
-            socket.bind(&addr.into())?;
-            socket.listen(backlog.min(i32::MAX as u32) as i32)?;
-            socket.set_nonblocking(true)?;
-            Ok(socket.into())
-        })
-        .collect()
+    let socket = |addr: SocketAddr| -> std::io::Result<socket2::Socket> {
+        let domain = match addr {
+            SocketAddr::V4(_) => socket2::Domain::IPV4,
+            SocketAddr::V6(_) => socket2::Domain::IPV6,
+        };
+        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    };
+    let backlog = backlog.min(i32::MAX as u32) as i32;
+
+    let first = socket(addr)?;
+    first.bind(&addr.into())?;
+    first.listen(backlog)?;
+    first.set_reuse_port(true)?;
+    let first: std::net::TcpListener = first.into();
+    // Not `addr`: a port of 0 has been resolved by now.
+    let addr = first.local_addr()?;
+
+    let mut listeners = vec![first];
+    for _ in 1..n {
+        let sibling = socket(addr)?;
+        sibling.set_reuse_port(true)?;
+        sibling.bind(&addr.into())?;
+        sibling.listen(backlog)?;
+        listeners.push(sibling.into());
+    }
+    Ok(listeners)
 }
 
 /// One accepted connection on its way to a worker.
@@ -1756,9 +1776,7 @@ where
     // Each listener loads the certificate again inside its own task, where an
     // error would not be seen until shutdown.
     #[cfg(feature = "tls")]
-    if let Some(t) = &app.config().tls {
-        acceptor_from_pem(&t.cert, &t.key)?;
-    }
+    tls_acceptor_for(&app)?;
 
     // Bind everything first, so a failure is reported *before* any address
     // starts serving. Binding inside the spawned tasks meant a failure was not
@@ -1873,12 +1891,12 @@ where
     // both be honoured — and silently picking one is how the mismatch went
     // unnoticed. An application fronted by a TLS-terminating proxy should not be
     // configuring `tls` at all; one that is has said something it does not mean.
-    if app.config().tls.is_some() {
+    if app.uses_tls() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "this app is configured for TLS, which a Unix socket cannot carry: \
              serving it here would be cleartext while still advertising HSTS. \
-             Drop the `tls` configuration to serve over a Unix socket, or use \
+             Drop the `tls`/`tls_config` setting to serve over a Unix socket, or use \
              `serve`/`start` to terminate TLS on a TCP listener.",
         ));
     }
@@ -1932,7 +1950,6 @@ where
         }
     }
 
-    drain.wait(shutdown_timeout_ms).await;
     // Leave no socket file behind for the next start to trip over — but only
     // our own. If something else has taken the path over in the meantime, the
     // node sitting there belongs to a listener that is still serving, and
@@ -1940,9 +1957,14 @@ where
     // noticing: it goes on accepting on an inode with no name, and the next
     // client to resolve the path finds nothing. Comparing device and inode is
     // exact where comparing paths is not.
+    //
+    // Done while still listening: until then the inode cannot be reused, and a
+    // successor probing the path sees it as taken rather than stale.
     if bound.is_some() && bound == socket_identity(path) {
         let _ = std::fs::remove_file(path);
     }
+    drop(listener);
+    drain.wait(shutdown_timeout_ms).await;
     Ok(())
 }
 
@@ -2830,4 +2852,29 @@ async fn respond(
             .expect("response build is infallible"),
         pipeline_applied,
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod reuseport_tests {
+    use super::reuseport_listeners;
+
+    #[test]
+    fn every_listener_gets_connections_and_no_second_set_can_join() {
+        let listeners = reuseport_listeners(([127, 0, 0, 1], 0).into(), 128, 4).unwrap();
+        let addr = listeners[0].local_addr().unwrap();
+
+        let second = reuseport_listeners(addr, 128, 4).map(drop);
+        assert_eq!(
+            second.map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::AddrInUse)
+        );
+
+        // The chance that one of four receives none of 64 is about 4e-8.
+        let _clients: Vec<_> = (0..64)
+            .map(|_| std::net::TcpStream::connect(addr).unwrap())
+            .collect();
+        for listener in &listeners {
+            assert!(listener.accept().is_ok(), "a listener got no connection");
+        }
+    }
 }

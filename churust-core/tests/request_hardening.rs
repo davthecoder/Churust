@@ -36,12 +36,7 @@ async fn a_needlessly_escaped_path_is_an_alias() {
 #[tokio::test]
 async fn an_escape_that_carries_meaning_is_left_alone() {
     let strict = client(PathPolicy::Strict);
-    for path in [
-        "/files/a%20b",
-        "/files/a%2Fb",
-        "/files/%2E%2E",
-        "/files/%C3%A9",
-    ] {
+    for path in ["/files/a%20b", "/files/a%2Fb", "/files/%C3%A9"] {
         let res = strict.get(path).send().await;
         assert_eq!(res.status(), StatusCode::OK, "{path}");
     }

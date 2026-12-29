@@ -8,6 +8,7 @@
 #![cfg(feature = "tls")]
 
 use crate::pem::{load_certs, load_key};
+use crate::App;
 use std::io;
 use std::sync::Arc;
 use tokio_rustls::rustls::crypto::{aws_lc_rs, CryptoProvider};
@@ -19,6 +20,49 @@ pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()))
+}
+
+/// The acceptor the TCP transports serve `app` with, or `None` for plaintext.
+pub(crate) fn acceptor(app: &App) -> io::Result<Option<TlsAcceptor>> {
+    let invalid = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    let Some(custom) = app.tls_config() else {
+        let paths = app.config().tls.as_ref();
+        return paths
+            .map(|t| acceptor_from_pem(&t.cert, &t.key))
+            .transpose();
+    };
+    if app.config().tls.is_some() {
+        return invalid(
+            "both `tls_config` and certificate paths (`tls(..)` or `[tls]`) are set; \
+             keep one"
+                .into(),
+        );
+    }
+    // Negotiating it and then speaking HTTP is protocol confusion.
+    if let Some(other) = custom
+        .alpn_protocols
+        .iter()
+        .find(|p| ![&b"h2"[..], b"http/1.1", b"http/1.0"].contains(&p.as_slice()))
+    {
+        return invalid(format!(
+            "`tls_config` offers ALPN protocol {:?}, which the engine cannot serve",
+            String::from_utf8_lossy(other)
+        ));
+    }
+    if custom.max_early_data_size != 0 {
+        return invalid("`tls_config` enables early data, which can be replayed".into());
+    }
+    let mut config = custom.clone();
+    if config.alpn_protocols.is_empty() {
+        Arc::make_mut(&mut config).alpn_protocols = default_alpn();
+    }
+    Ok(Some(TlsAcceptor::from(config)))
+}
+
+/// HTTP/2 first, then HTTP/1.1; the order is the server's preference. Without
+/// ALPN a client that supports HTTP/2 still falls back to HTTP/1.1.
+fn default_alpn() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
 }
 
 /// Build a [`TlsAcceptor`] from a PEM certificate chain and private key on disk.
@@ -46,11 +90,7 @@ pub(crate) fn acceptor_from_pem(cert_path: &str, key_path: &str) -> io::Result<T
         .with_single_cert(certs, key)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-    // Advertise HTTP/2 first, then HTTP/1.1. ALPN is how h2 is negotiated over
-    // TLS at all — without it a client that supports HTTP/2 still falls back to
-    // HTTP/1.1, so the engine's h2 support would never be reached in practice.
-    // Order is the server's preference.
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config.alpn_protocols = default_alpn();
 
     Ok(TlsAcceptor::from(Arc::new(config)))
 }

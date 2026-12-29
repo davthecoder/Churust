@@ -1070,4 +1070,24 @@ mod tests {
              behind one another on the connection lock"
         );
     }
+
+    #[tokio::test]
+    async fn the_session_cookie_is_secure_and_lasts_a_day() {
+        use churust_core::{Churust, Session, Sessions, TestClient};
+
+        let (redis, _) = store();
+        let app = Churust::server()
+            .install(Sessions::with_store(redis))
+            .routing(|r| {
+                r.get("/", |s: Session| async move {
+                    s.set("user", "ana");
+                    ""
+                });
+            })
+            .build();
+        let res = TestClient::new(app).get("/").send().await;
+        let cookie = res.header("set-cookie").unwrap();
+        assert!(cookie.contains("; Secure"), "{cookie}");
+        assert!(cookie.contains("; Max-Age=86400"), "{cookie}");
+    }
 }

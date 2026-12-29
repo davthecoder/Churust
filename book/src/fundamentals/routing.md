@@ -65,13 +65,21 @@ with a satisfied guard wins; ambiguity is refused rather than guessed.
 | `redirect` | `308` to the canonical form |
 | `collapse` | Collapse silently |
 
+`call.path()` is canonical before any middleware, guard or handler, under every
+policy: repeated slashes collapsed; `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @`
+as themselves; every other byte `%XX` in upper-case hex; decoded once. So
+`/files/%40internal` reads `/files/@internal`, and `/caf%c3%a9` reads
+`/caf%C3%A9`. Write prefix literals in that form. Authorize on `path()`, never on
+`call.uri()`, which keeps the target as sent. A `.` or `..` segment in any
+spelling is `404` under `strict` and `redirect`.
+
 Silent collapsing can make prefix-based auth checks bypassable and cache
 identity ambiguous — prefer `strict` or explicit redirects.
 
-The slash rule works one way only. A route registered **with** a trailing slash
-(`/admin/`) also answers without it, under every policy, so a middleware testing
-`path().starts_with("/admin/")` does not see `/admin`. Protect such a route with
-`intercept` on its group, or test for both spellings.
+`path()` ends in `/` exactly when the route that serves the request was
+registered with one; a wildcard route keeps the request's own. So a route
+registered as `/admin/` also answers `/admin`, and both read `/admin/`, while
+under `collapse` a request for `/admin/` served by `/admin` reads `/admin`.
 
 Configure via `churust.toml` (`path_policy`) or the builder DSL. See
 [Configuration keys](../reference/config.md).
