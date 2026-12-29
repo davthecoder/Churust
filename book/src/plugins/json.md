@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.6", features = ["json"] }
+churust = { version = "0.7", features = ["json"] }
 ```
 
 ## `Json<T>`

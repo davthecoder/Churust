@@ -7,7 +7,7 @@ Implies `tls` / QUIC credentials.
 ## Enable
 
 ```toml
-churust = { version = "0.6", features = ["http3"] }
+churust = { version = "0.7", features = ["http3"] }
 ```
 
 ## What you get
@@ -36,7 +36,8 @@ TCP one would be a bound you believed you had. These all apply here:
 | `max_tls_handshakes` | Concurrent QUIC handshakes — TLS 1.3 either way |
 | `tls_handshake_timeout_ms` | Handshake deadline, queue wait included |
 | `keep_alive_ms` | QUIC idle timeout (see below for `0`) |
-| `h2_max_concurrent_streams` | Request streams per connection (see below for `0`) |
+| `h2_max_concurrent_streams` | Request streams, and running handlers, per connection (see below for `0`) |
+| `max_in_flight_requests` | Handlers running at once, shared with TCP, then `503` |
 | `h2_max_header_list_size` | h3 `max_field_section_size` |
 | `request_timeout_ms` | Body read plus handler, as one budget |
 | `max_body_bytes` | Request body cap |
@@ -56,11 +57,20 @@ Two things behave differently here, both deliberately:
   translated: quinn allocates one slot per *advertised* stream when it builds a
   connection, so advertising a varint maximum is a four-quintillion-iteration
   loop triggered by the first packet from any peer. The listener keeps the
-  default `200` instead.
+  default `200` instead. The cap on running handlers is still removed.
 - **A request body is collected before dispatch**, where the TCP path streams it.
   That is what lets a truncated body be refused before a handler ever runs on a
   fragment, which is undetectable afterwards because a truncated body is just a
   shorter body. The cost is one `max_body_bytes` per in-flight request.
+
+As on TCP, a handler that has started runs to completion, even if its client
+leaves or gets `408`. A request waiting for its connection's place does not
+start if the client resets it first, or once its connection has closed. A client that had already sent everything
+and then only stopped reading (`STOP_SENDING`) cannot be seen, so its request
+still runs. A `408` therefore does not mean nothing happened.
+
+HTTP/3 has no graceful shutdown: it does not wait for running handlers when the
+process stops.
 
 `serve` reads these from the app. If you build a `quinn::ServerConfig` yourself
 and use `serve_with_config`, the transport parameters are yours — the per-stream

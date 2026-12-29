@@ -45,6 +45,12 @@ assert_eq!(res.status(), StatusCode::CREATED);
 
 Helpers include `get`, `post`, `put`, `delete`, and a generic `request(method, uri)`.
 
+The handler runs on a task of its own, as on the server, so a task-local set
+around `send()` is not seen by it.
+
+`TestClient` applies neither handler cap (`max_in_flight_requests`,
+`h2_max_concurrent_streams`).
+
 ## Assertions
 
 ```rust

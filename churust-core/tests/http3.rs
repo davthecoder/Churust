@@ -9,7 +9,10 @@ use bytes::{Buf, Bytes};
 use churust_core::{Body, Call, Churust, Response, TestClient};
 use http::StatusCode;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// A self-signed certificate, generated in process so no key material is
 /// checked into the repository.
@@ -1144,4 +1147,221 @@ async fn an_unvalidated_address_is_sent_a_retry() {
         .unwrap();
     // Long header, fixed bit, packet type 0b11: Retry in QUIC version 1.
     assert_eq!(reply[0] & 0xF0, 0xF0, "first byte {:#04x}", reply[0]);
+}
+
+/// A `/slow` handler that waits for a permit on `release`, counting the times
+/// it started and finished.
+#[derive(Clone)]
+struct Slow {
+    started: Arc<AtomicUsize>,
+    finished: Arc<AtomicUsize>,
+    release: Arc<Semaphore>,
+}
+
+impl Slow {
+    fn new() -> Self {
+        Self {
+            started: Arc::default(),
+            finished: Arc::default(),
+            release: Arc::new(Semaphore::new(0)),
+        }
+    }
+
+    async fn serve(&self, builder: churust_core::AppBuilder, cert: &Cert) -> SocketAddr {
+        let slow = self.clone();
+        let app = builder
+            .routing(move |r| {
+                r.get("/slow", move |_c: Call| {
+                    let slow = slow.clone();
+                    async move {
+                        slow.started.fetch_add(1, SeqCst);
+                        let _release = slow.release.acquire().await;
+                        slow.finished.fetch_add(1, SeqCst);
+                        "done"
+                    }
+                });
+            })
+            .build();
+        serve(app, cert).await
+    }
+}
+
+async fn reaches(counter: &AtomicUsize, n: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while counter.load(SeqCst) < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the handler never got there");
+}
+
+/// An h3 client that stays open, so a test can abandon one of its requests.
+async fn client(addr: SocketAddr, cert: &Cert) -> (quinn::Connection, H3Sender) {
+    let connection = connect_only(addr, cert).await;
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(connection.clone()))
+        .await
+        .expect("an h3 client");
+    tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    (connection, send)
+}
+
+type H3Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+fn get_slow() -> http::Request<()> {
+    http::Request::get("https://localhost/slow")
+        .body(())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_timed_out_h3_handler_finishes() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let builder = Churust::server().request_timeout_ms(200);
+    let addr = slow.serve(builder, &cert).await;
+
+    let (head, _) = request_head(addr, &cert, http::Method::GET, "/slow", None).await;
+    assert_eq!(head.status(), StatusCode::REQUEST_TIMEOUT);
+    assert!(head.headers().contains_key("x-content-type-options"));
+
+    slow.release.add_permits(1);
+    reaches(&slow.finished, 1).await;
+}
+
+#[tokio::test]
+async fn a_disconnected_h3_handler_finishes() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let addr = slow.serve(Churust::server(), &cert).await;
+
+    let (connection, mut send) = client(addr, &cert).await;
+    let mut stream = send.send_request(get_slow()).await.expect("a stream");
+    stream.finish().await.expect("finish the request");
+    reaches(&slow.started, 1).await;
+    connection.close(0u32.into(), b"gone");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    slow.release.add_permits(1);
+    reaches(&slow.finished, 1).await;
+}
+
+#[tokio::test]
+async fn a_full_h3_server_answers_503() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let builder = Churust::server().max_in_flight_requests(1);
+    let addr = slow.serve(builder, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut stream = send.send_request(get_slow()).await.expect("a stream");
+    stream.finish().await.expect("finish the request");
+    reaches(&slow.started, 1).await;
+
+    let (head, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        request_head(addr, &cert, http::Method::GET, "/slow", None),
+    )
+    .await
+    .expect("a full server should answer at once");
+    assert_eq!(head.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(head.headers().contains_key("x-content-type-options"));
+    assert_eq!(slow.started.load(SeqCst), 1);
+
+    slow.release.add_permits(1);
+    reaches(&slow.finished, 1).await;
+}
+
+/// A client that cancels both halves of a stream gets its place in the stream
+/// limit back, but the handler behind it is still running; the next request
+/// waits for it, and is dropped if its client gives up first.
+#[tokio::test]
+async fn an_h3_request_abandoned_while_queued_never_starts() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let builder = Churust::server().h2_max_concurrent_streams(1);
+    let addr = slow.serve(builder, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut first = send.send_request(get_slow()).await.expect("a stream");
+    first.finish().await.expect("finish the request");
+    reaches(&slow.started, 1).await;
+    let cancelled = h3::error::Code::H3_REQUEST_CANCELLED;
+    first.stop_stream(cancelled);
+    first.stop_sending(cancelled);
+
+    let mut queued = tokio::time::timeout(Duration::from_secs(10), send.send_request(get_slow()))
+        .await
+        .expect("a stream cancelled both ways should free its place in the stream limit")
+        .expect("a stream");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(slow.started.load(SeqCst), 1, "over the per-connection cap");
+    queued.stop_stream(cancelled);
+    queued.stop_sending(cancelled);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    slow.release.add_permits(2);
+    reaches(&slow.finished, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(slow.started.load(SeqCst), 1, "started for a client gone");
+}
+
+#[tokio::test]
+async fn an_h3_connection_never_runs_more_handlers_than_its_cap() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let builder = Churust::server().h2_max_concurrent_streams(1);
+    let addr = slow.serve(builder, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut first = send.send_request(get_slow()).await.expect("a stream");
+    first.finish().await.expect("finish the request");
+    reaches(&slow.started, 1).await;
+    let cancelled = h3::error::Code::H3_REQUEST_CANCELLED;
+    first.stop_stream(cancelled);
+    first.stop_sending(cancelled);
+
+    let mut queued = tokio::time::timeout(Duration::from_secs(10), send.send_request(get_slow()))
+        .await
+        .expect("a stream cancelled both ways should free its place in the stream limit")
+        .expect("a stream");
+    queued.finish().await.expect("finish the request");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(slow.started.load(SeqCst), 1, "over the per-connection cap");
+
+    slow.release.add_permits(2);
+    reaches(&slow.finished, 2).await;
+}
+
+/// A request still queued when its connection closes has no one to answer, even
+/// though all of it arrived.
+#[tokio::test]
+async fn an_h3_request_queued_on_a_closed_connection_never_starts() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let builder = Churust::server().h2_max_concurrent_streams(1);
+    let addr = slow.serve(builder.request_timeout_ms(2_000), &cert).await;
+
+    let (connection, mut send) = client(addr, &cert).await;
+    let mut first = send.send_request(get_slow()).await.expect("a stream");
+    first.finish().await.expect("finish the request");
+    reaches(&slow.started, 1).await;
+    // The `408` releases the stream while its handler goes on, which is what
+    // lets a second request in to queue.
+    first.recv_response().await.expect("the 408");
+    while first.recv_data().await.expect("a body chunk").is_some() {}
+
+    let mut queued = tokio::time::timeout(Duration::from_secs(10), send.send_request(get_slow()))
+        .await
+        .expect("a free stream")
+        .expect("a stream");
+    queued.finish().await.expect("finish the request");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    connection.close(0u32.into(), b"gone");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    slow.release.add_permits(2);
+    reaches(&slow.finished, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(slow.started.load(SeqCst), 1, "started for a client gone");
 }

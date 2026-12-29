@@ -23,6 +23,8 @@ use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Refuse to serve a TLS-configured application that was built without the
 /// `tls` feature.
@@ -336,17 +338,44 @@ struct Drain {
     /// requests on its connection when it flips.
     signal: tokio::sync::watch::Sender<bool>,
     /// Handed out by [`Drain::token`] and held for the lifetime of each
-    /// connection task. `wait` finishes when the last clone is dropped, which
-    /// is exactly when the last connection has finished.
+    /// connection task and, through a [`Tracker`], of each handler. `wait`
+    /// finishes when the last clone is dropped, which is when the last
+    /// connection and the last handler have finished.
     guard: Option<tokio::sync::mpsc::Sender<()>>,
     finished: tokio::sync::mpsc::Receiver<()>,
+    /// Handlers holding a [`Tracker`], reported if the wait expires.
+    running: Arc<AtomicUsize>,
 }
 
 /// A connection's share of the drain: watch one end, hold the other.
 struct DrainToken {
     signal: tokio::sync::watch::Receiver<bool>,
-    /// Never read. Dropping it is the signal that this connection is done.
+    /// Dropping it says this connection is done; cloned for each handler.
+    guard: tokio::sync::mpsc::Sender<()>,
+    running: Arc<AtomicUsize>,
+}
+
+/// A running handler's share of the drain. It outlives its connection when the
+/// client leaves first.
+struct Tracker {
+    running: Arc<AtomicUsize>,
     _guard: tokio::sync::mpsc::Sender<()>,
+}
+
+impl DrainToken {
+    fn tracker(&self) -> Tracker {
+        self.running.fetch_add(1, Ordering::Relaxed);
+        Tracker {
+            running: self.running.clone(),
+            _guard: self.guard.clone(),
+        }
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Drain {
@@ -357,6 +386,7 @@ impl Drain {
             signal,
             guard: Some(guard),
             finished,
+            running: Arc::default(),
         }
     }
 
@@ -365,11 +395,13 @@ impl Drain {
             signal: self.signal.subscribe(),
             // `guard` is Some for as long as the accept loop runs; `wait`
             // takes it, so this cannot be called afterwards.
-            _guard: self.guard.clone().expect("token after wait"),
+            guard: self.guard.clone().expect("token after wait"),
+            running: self.running.clone(),
         }
     }
 
-    /// Tell every connection to wind down, then wait — for at most
+    /// Tell every connection to wind down, then wait for them and for every
+    /// running handler — for at most
     /// `timeout_ms`, or indefinitely if that is zero.
     ///
     /// Bounding this is the point: one slow request must not delay exit
@@ -388,7 +420,7 @@ impl Drain {
         } else {
             let grace = std::time::Duration::from_millis(timeout_ms);
             if tokio::time::timeout(grace, drained).await.is_err() {
-                tracing_drain_timeout(timeout_ms);
+                tracing_drain_timeout(timeout_ms, self.running.load(Ordering::Relaxed));
             }
         }
     }
@@ -428,17 +460,29 @@ pub(crate) struct ConnGuard(#[allow(dead_code)] std::sync::Arc<ConnGuardInner>);
 
 pub(crate) struct ConnGuardInner {
     _slot: ConnSlot,
-    /// Underscored because only the `ws` build reads it: for an HTTP connection
-    /// the token is held, not watched — `serve_stream` watches the signal
-    /// directly — and merely holding it is what makes the drain wait.
-    _token: DrainToken,
+    /// Handlers this connection may have running. A stream reset frees the
+    /// stream at once but not the handler, so hyper's stream limit is not
+    /// enough.
+    handlers: Option<Arc<tokio::sync::Semaphore>>,
+    /// The server-wide `max_in_flight_requests` budget.
+    requests: Option<Arc<tokio::sync::Semaphore>>,
+    /// Merely holding it is what makes the drain wait. Its signal is watched
+    /// only by the `ws` build — `serve_stream` watches it directly.
+    token: DrainToken,
 }
 
 impl ConnGuard {
-    fn new(slot: ConnSlot, token: DrainToken) -> Self {
+    fn new(
+        slot: ConnSlot,
+        token: DrainToken,
+        handlers: u32,
+        requests: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Self {
         Self(std::sync::Arc::new(ConnGuardInner {
             _slot: slot,
-            _token: token,
+            handlers: semaphore(handlers as usize),
+            requests,
+            token,
         }))
     }
 
@@ -454,14 +498,48 @@ impl ConnGuard {
     /// at `shutdown_timeout_ms = 0`.
     #[cfg(feature = "ws")]
     pub(crate) async fn draining(&self) {
-        let mut signal = self.0._token.signal.clone();
+        let mut signal = self.0.token.signal.clone();
         // `wait_for` rather than `changed`, so a signal that fired before this
         // was called is still seen — the same reason `serve_stream` uses it.
         let _ = signal.wait_for(|fired| *fired).await;
     }
 }
 
-/// How many connections, and how many TLS handshakes, may be in progress.
+/// A budget of `n`, where `0` means unlimited.
+pub(crate) fn semaphore(n: usize) -> Option<Arc<tokio::sync::Semaphore>> {
+    // Capped: `Semaphore::new` panics above `MAX_PERMITS`.
+    (n > 0).then(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            n.min(tokio::sync::Semaphore::MAX_PERMITS),
+        ))
+    })
+}
+
+/// Say that requests are being refused, at most once a second so that a flood
+/// does not flood the log too.
+pub(crate) fn warn_full() {
+    static LAST: Throttle = Throttle::new(None);
+    if once_a_second(&LAST) {
+        tracing::warn!("max_in_flight_requests reached, answering 503");
+    }
+}
+
+/// When a rate-limited warning was last written.
+pub(crate) type Throttle = std::sync::Mutex<Option<std::time::Instant>>;
+
+/// Whether a warning is due, at most once a second.
+pub(crate) fn once_a_second(last: &Throttle) -> bool {
+    let Ok(mut last) = last.try_lock() else {
+        return false;
+    };
+    let due = !matches!(*last, Some(at) if at.elapsed().as_secs() < 1);
+    if due {
+        *last = Some(std::time::Instant::now());
+    }
+    due
+}
+
+/// How many connections and TLS handshakes may be in progress.
 ///
 /// The listen backlog bounds what the kernel queues before the accept loop
 /// reaches it. These bound what the process takes on. Without them the only
@@ -479,9 +557,8 @@ impl AcceptLimits {
     fn from(cfg: &crate::app::ServerConfig) -> Self {
         // `0` means unlimited for every one of these, so a caller who does not
         // want a bound is not forced to invent a large number.
-        let sem = |n: usize| (n > 0).then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(n)));
         Self {
-            connections: sem(cfg.max_connections),
+            connections: semaphore(cfg.max_connections),
             #[cfg(feature = "tls")]
             handshakes: (cfg.max_tls_handshakes > 0)
                 .then(|| crate::handshake::Budget::new(cfg.max_tls_handshakes)),
@@ -1948,7 +2025,7 @@ async fn serve_stream<S>(
     let mut signal = token.signal.clone();
     // One share of the budget for this connection, cloned into any upgraded
     // socket so the permit outlives the HTTP connection future.
-    let guard = ConnGuard::new(slot, token);
+    let guard = ConnGuard::new(slot, token, cfg.h2_max_concurrent_streams, app.requests());
 
     // Taken once for the connection. See `App::security_snapshot`.
     let security = app.security_snapshot();
@@ -2290,11 +2367,73 @@ async fn serve_stream<S>(
 /// Reported when the grace period expires with requests still in flight.
 ///
 /// Not an error: exiting on time is the point, and the alternative is hanging.
-fn tracing_drain_timeout(ms: u64) {
+/// `running` counts the handlers of one listener or sharded worker, not of the
+/// whole server, so several such warnings may appear.
+fn tracing_drain_timeout(ms: u64, running: usize) {
     tracing::warn!(
         grace_ms = ms,
+        running,
         "graceful shutdown timed out; exiting with requests in flight"
     );
+}
+
+/// A request body as the engine and the handler's reads share it.
+struct Upload<S> {
+    /// Set once the handler has answered in time, which lifts the deadline: a
+    /// streaming response may go on reading.
+    answered: AtomicBool,
+    /// Emptied by the engine when it sends `408`. Unread bytes would otherwise
+    /// hold the connection, or its HTTP/2 flow-control window, for as long as
+    /// the abandoned handler runs.
+    chunks: std::sync::Mutex<Option<S>>,
+}
+
+/// `upload`'s chunks, failing with `408` from `deadline` on unless answered by
+/// then.
+///
+/// A handler outlives its client's patience, so without this a body that never
+/// finishes would hold it for ever.
+fn until<S>(upload: Arc<Upload<S>>, deadline: tokio::time::Instant) -> crate::call::BodyStream
+where
+    S: futures_util::Stream<Item = crate::Result<Bytes>> + Send + Unpin + 'static,
+{
+    let chunks = futures_util::stream::unfold(Some(upload), move |upload| async move {
+        let upload = upload?;
+        // A released body is `Some(None)`, never a clean end. The lock is held
+        // for one poll at a time, so the engine can take the body in between.
+        let next = futures_util::future::poll_fn(|cx| {
+            match upload
+                .chunks
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.as_mut().map(|chunks| chunks.poll_next_unpin(cx)))
+            {
+                Some(polled) => polled.map(Some),
+                None => std::task::Poll::Ready(None),
+            }
+        });
+        let answered = || upload.answered.load(Ordering::Relaxed);
+        let mut next = std::pin::pin!(next);
+        // Checked first: `timeout_at` alone would still hand over a chunk
+        // that was already waiting.
+        let mut read = None;
+        if !answered() && tokio::time::Instant::now() < deadline {
+            read = tokio::time::timeout_at(deadline, next.as_mut()).await.ok();
+        }
+        // Asked again: the answer may have come while this read waited.
+        if read.is_none() && answered() {
+            read = Some(next.await);
+        }
+        match read {
+            Some(Some(next)) => next.map(|chunk| (chunk, Some(upload))),
+            _ => {
+                let late = crate::Error::new(StatusCode::REQUEST_TIMEOUT, "request body timed out");
+                Some((Err(late), None))
+            }
+        }
+    });
+    // Fused: `unfold` panics when polled again after it has ended.
+    Box::pin(chunks.fuse())
 }
 
 /// Serve one request, and harden whatever comes back on the way out.
@@ -2342,8 +2481,8 @@ async fn handle(
     // work.
     //
     // `respond` still reports `false` for the responses that never reached the
-    // pipeline — the two framing refusals, the oversized-body refusal, and a
-    // handler that ran out of time — because those genuinely have no headers
+    // pipeline — the two framing refusals, the oversized-body refusal, a full
+    // server's `503`, and a handler that ran out of time — because those genuinely have no headers
     // yet. `security_headers_survive_the_engines_own_refusals` covers each one.
     if !pipeline_applied {
         if let Some((set, over_tls)) = &security {
@@ -2361,8 +2500,9 @@ async fn handle(
 /// Returns the response and whether the pipeline produced it.
 ///
 /// `false` means nothing has applied the security header set yet: the refusals
-/// below return before dispatch, and a timed-out request has its response
-/// replaced after the pipeline's own has been abandoned. `handle` uses the flag
+/// below return before dispatch, as does the `503` of a full server, and a
+/// timed-out request has its response replaced after the pipeline's own has
+/// been abandoned. `handle` uses the flag
 /// to avoid applying the set twice to the responses that already carry it.
 async fn respond(
     app: App,
@@ -2406,12 +2546,6 @@ async fn respond(
             return Ok((res, false));
         }
     }
-
-    // Only the WebSocket branch below consumes this. Discarded explicitly
-    // rather than silencing the whole function, which would also hide a
-    // genuinely unused variable.
-    #[cfg(not(feature = "ws"))]
-    let _ = &conn_guard;
 
     // RFC 9112 §6.3 rule 3: a request carrying both `Transfer-Encoding` and
     // `Content-Length` is framed by the transfer coding, and "ought to be
@@ -2521,6 +2655,46 @@ async fn respond(
     // below unchanged.
     let empty_body = http_body::Body::is_end_stream(&body);
 
+    // One deadline for the whole request: the wait for the handler and the
+    // reading of its body. `None` when disabled, or too far off to represent.
+    let deadline = crate::run::deadline(timeout_ms);
+    // The body, when it has a deadline to be released or lifted at.
+    let mut upload = None;
+    // Read before `parts` moves into the `Call`.
+    let http1 = parts.version < http::Version::HTTP_2;
+
+    // The connection's own place first, waited for, so that a request queued
+    // behind its connection holds none of the server's. Dropping this future
+    // while it waits, as a stream reset does, means the handler never starts.
+    let place = match &conn_guard.0.handlers {
+        Some(handlers) => {
+            let wait = handlers.clone().acquire_owned();
+            match deadline {
+                Some(at) => tokio::time::timeout_at(at, wait)
+                    .await
+                    .map_err(|_| StatusCode::REQUEST_TIMEOUT),
+                None => Ok(wait.await),
+            }
+            // `acquire_owned` only fails on a closed semaphore, and nothing
+            // closes these.
+            .map(Result::ok)
+        }
+        None => Ok(None),
+    };
+    // Held by the handler's task, so both places are freed when it ends, and
+    // shutdown waits for it.
+    let hold = place.and_then(|place| match &conn_guard.0.requests {
+        Some(requests) => requests
+            .clone()
+            .try_acquire_owned()
+            .map(|total| (place, Some(total)))
+            .map_err(|_| {
+                warn_full();
+                StatusCode::SERVICE_UNAVAILABLE
+            }),
+        None => Ok((place, None)),
+    });
+
     // The body is handed to the handler as a stream rather than collected here.
     // Collecting first made `max_body_bytes` a hard ceiling on upload size and
     // made memory scale with concurrent uploads. `Limited` still enforces the
@@ -2530,7 +2704,7 @@ async fn respond(
         None
     } else {
         let limited = Limited::new(body, max_body);
-        Some(Box::pin(BodyDataStream::new(limited).map(|r| {
+        let chunks = BodyDataStream::new(limited).map(|r| {
             r.map_err(|e| {
                 // Match the error's *type*, not its message. The message belongs
                 // to http-body-util and can change in a patch release, which would
@@ -2543,7 +2717,18 @@ async fn respond(
                     crate::Error::bad_request(format!("error reading request body: {e}"))
                 }
             })
-        })))
+        });
+        Some(match deadline {
+            Some(at) => {
+                let shared = Arc::new(Upload {
+                    answered: AtomicBool::new(false),
+                    chunks: std::sync::Mutex::new(Some(chunks)),
+                });
+                upload = Some(shared.clone());
+                until(shared, at)
+            }
+            None => Box::pin(chunks),
+        })
     };
 
     // A buffered empty body where there was nothing to stream. Identical to
@@ -2571,7 +2756,7 @@ async fn respond(
                 max_message_bytes: ws_max_message_bytes,
             });
         }
-        std::pin::pin!(app.process_call(build_call(), extensions))
+        Box::pin(app.process_call(build_call(), extensions))
     };
     #[cfg(not(feature = "ws"))]
     let process = {
@@ -2579,37 +2764,58 @@ async fn respond(
         // nothing. The peer address rides on the `Call` itself; see
         // `Call::set_peer`.
         let extensions = http::Extensions::new();
-        std::pin::pin!(app.process_call(build_call(), extensions))
+        Box::pin(app.process_call(build_call(), extensions))
     };
 
-    // `process` is a `Pin<&mut _>`, not the future — and the future was built
-    // straight into the pinned slot above rather than moved into it.
+    // `process` is boxed because it is large — 2,616 bytes for the benchmark
+    // app — and `run` takes it by value into a task of its own. Moving the box
+    // moves sixteen bytes; moving the future showed up as `memcpy` under
+    // `benchmarks/profile.sh`.
     //
-    // It is the whole request: the pipeline, the handler, and the `Call`
-    // threaded through both, awaited inline the whole way down because the
-    // pipeline deliberately does not box its terminal. That comes to **2,616
-    // bytes** for the benchmark app, and `tokio::time::timeout` takes its
-    // future *by value* — so every request used to memcpy all of it into the
-    // wrapper. `__memcpy_generic` was 20% of user-space cycles under
-    // `benchmarks/profile.sh`, most of it charged to this function.
+    // It runs on that task so that a client disconnect, a stream reset or the
+    // deadline stops the waiting here and not the handler.
     //
-    // Pinning first fixed the copy into `Timeout`; building in place fixes the
-    // copy into the pin. `Pin<&mut F>` is a `Future` when `F` is, so both the
-    // timeout branch and the one below hand over sixteen bytes.
-    // Tracks whether the response below came out of the pipeline. A timeout
-    // discards whatever the pipeline was going to return, so the substitute has
-    // not been through the security middleware and `handle` has to apply the
+    // `pipeline_applied` tracks whether the response below came out of the
+    // pipeline. The substitute for a timeout, or for a full server's `503`, has
+    // not been through the security middleware, so `handle` has to apply the
     // set itself.
     let mut pipeline_applied = true;
-    let res = if timeout_ms == 0 {
-        process.await
-    } else {
-        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), process).await {
-            Ok(res) => res,
-            Err(_) => {
-                pipeline_applied = false;
-                crate::response::Response::text("Request Timeout")
-                    .with_status(StatusCode::REQUEST_TIMEOUT)
+    let outcome = match hold {
+        Ok(hold) => {
+            let hold = (hold, conn_guard.0.token.tracker());
+            crate::run::run(process, deadline, hold).await
+        }
+        Err(status) => Err(status),
+    };
+    let res = match outcome {
+        Ok(res) => {
+            if let Some(upload) = upload {
+                upload.answered.store(true, Ordering::Relaxed);
+            }
+            res
+        }
+        Err(status) => {
+            pipeline_applied = false;
+            // Only here: a client that goes away drops this future instead, and
+            // its handler may still read what has arrived.
+            if let Some(Ok(mut slot)) = upload.as_ref().map(|upload| upload.chunks.lock()) {
+                slot.take();
+            }
+            let res =
+                crate::response::Response::text(status.canonical_reason().unwrap_or_default())
+                    .with_status(status);
+            // The handler may still own an unread body, and hyper reads no next
+            // request past one. HTTP/2 has streams for that, and forbids the
+            // field.
+            let unread = status == StatusCode::REQUEST_TIMEOUT
+                || (status == StatusCode::SERVICE_UNAVAILABLE && !empty_body);
+            if http1 && unread {
+                res.with_header(
+                    http::header::CONNECTION,
+                    http::HeaderValue::from_static("close"),
+                )
+            } else {
+                res
             }
         }
     };

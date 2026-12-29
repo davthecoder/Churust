@@ -17,10 +17,11 @@ an empty one counts as unset.
 | `host` | `"0.0.0.0"` | Bind address |
 | `port` | `8080` | Port |
 | `max_body_bytes` | `1048576` | Max request body size |
-| `request_timeout_ms` | `30000` | Request timeout |
+| `request_timeout_ms` | `30000` | Then `408`; a started handler still runs to completion. `0` disables |
 | `keep_alive_ms` | `75000` | Idle keep-alive; `0` answers and closes |
 | `write_timeout_ms` | `30000` | Close a connection whose writes make no progress this long; `0` disables. HTTP/1 and HTTP/2 sockets only |
 | `max_connections` | `25000` | Concurrent connections; `0` unlimited |
+| `max_in_flight_requests` | `25000` | Handlers running at once, then `503`; `0` unlimited |
 | `max_tls_handshakes` | `256` | Concurrent TLS handshakes (QUIC included) |
 | `tls_handshake_timeout_ms` | `10000` | Handshake deadline, the wait for the `ClientHello` and for a slot included |
 | `shutdown_timeout_ms` | `30000` | Bounded drain on shutdown |
@@ -44,14 +45,19 @@ Two deliberate differences are worth knowing:
   `75000` ms idle bound rather than never expiring, which would leave a
   connection holding a `max_connections` permit for good.
 - **`h2_max_concurrent_streams`** is named for HTTP/2 and also caps concurrent
-  request streams per HTTP/3 connection. `0` means unlimited on HTTP/2 only: QUIC
-  allocates against whatever cap is advertised, so HTTP/3 keeps the default.
+  request streams per HTTP/3 connection, and on every transport the handlers one
+  connection has running. `0` removes the handler cap everywhere, but the stream
+  limit only on HTTP/2: QUIC allocates against whatever cap is advertised, so
+  HTTP/3 keeps the default.
 
 An HTTP/3 request body is collected before the request is dispatched, where the
 TCP path streams it to the handler. That is what lets a body truncated mid-flight
 be refused *without the handler running* on a fragment, and the cost is one
-`max_body_bytes` per in-flight request — bounded by
-`h2_max_concurrent_streams × max_connections`.
+`max_body_bytes` per request. Bodies still being collected are bounded by
+`max_body_bytes × h2_max_concurrent_streams × max_connections`. A handler can
+keep its body after its connection has ended, so bodies held by handlers are
+bounded by `max_in_flight_requests × max_body_bytes` (unbounded if
+`max_in_flight_requests` is `0`).
 
 ## `[tls]`
 
@@ -79,6 +85,7 @@ request_timeout_ms = 30000
 keep_alive_ms = 75000
 write_timeout_ms = 30000
 max_connections = 25000
+max_in_flight_requests = 25000
 max_tls_handshakes = 256
 tls_handshake_timeout_ms = 10000
 shutdown_timeout_ms = 30000

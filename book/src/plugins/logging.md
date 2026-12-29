@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.6", features = ["logging"] }
+churust = { version = "0.7", features = ["logging"] }
 ```
 
 ## Install

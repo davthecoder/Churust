@@ -82,7 +82,14 @@ pub struct ServerSection {
     /// it, and a slow upload consumes this budget however small it is. Raising
     /// [`max_body_bytes`](Self::max_body_bytes) therefore means raising this in
     /// step: a 100 MiB cap with a 30-second timeout rejects any client slower
-    /// than ~3.4 MiB/s, mid-transfer, with `408`.
+    /// than ~3.4 MiB/s, mid-transfer, with `408`. A response returned in time
+    /// lifts the limit on the body.
+    ///
+    /// The timeout ends the wait, not the handler: one that has started runs to
+    /// completion, so a `408` does not mean nothing happened. Put a deadline on
+    /// the handler's own outgoing calls; one that never returns holds its place
+    /// in [`max_in_flight_requests`](Self::max_in_flight_requests) until the
+    /// process exits.
     pub request_timeout_ms: u64,
     /// How long a connection may take to send its complete header block, in
     /// milliseconds (default `10000`). `0` disables it.
@@ -146,6 +153,11 @@ pub struct ServerSection {
     ///
     /// Without a bound, one slow request delays shutdown forever, which in a
     /// container means being killed rather than exiting cleanly.
+    ///
+    /// Blocking work ([`block`](crate::block), `spawn_blocking` or synchronous
+    /// code in a handler) is not cut half way, so it can delay exit past this
+    /// limit. The orchestrator's kill ends it, as does a second `SIGTERM` on
+    /// Unix when the server handles the signals itself.
     pub shutdown_timeout_ms: u64,
     /// Maximum reassembled WebSocket message size in bytes (default `4 MiB`).
     /// Requires the `ws` feature.
@@ -172,6 +184,11 @@ pub struct ServerSection {
     /// connection is an unbounded amount of concurrent work — the shape behind
     /// the HTTP/2 stream-flood denial-of-service family. hyper's own docs
     /// encourage setting an explicit limit rather than inheriting its default.
+    ///
+    /// It also caps the handlers one connection has running, which a stream
+    /// reset does not end. A request past that waits for a place, and can get
+    /// `408` without ever starting. `0` lets one connection use the whole
+    /// [`max_in_flight_requests`](Self::max_in_flight_requests) budget.
     pub h2_max_concurrent_streams: u32,
     /// How long an upgraded WebSocket may sit with no traffic in either
     /// direction before it is closed, in milliseconds (default `300000`, five
@@ -193,6 +210,13 @@ pub struct ServerSection {
     /// what the OS will hand out, and the failure mode is the whole process
     /// dying rather than new connections waiting.
     pub max_connections: usize,
+    /// Maximum handlers running at once across the server (default `25000`).
+    /// `0` means unlimited. A request past it is answered `503`.
+    ///
+    /// A handler counts until it ends, whether or not its client is still
+    /// there. A `503` the server answers for this means nothing ran; a `408`
+    /// or a stream reset does not, as the handler may have run.
+    pub max_in_flight_requests: usize,
     /// Maximum TLS handshakes in progress at once (default `256`). `0` means
     /// unlimited. Requires the `tls` feature.
     ///
@@ -280,6 +304,7 @@ impl Default for ServerSection {
             h2_max_concurrent_streams: 200,
             ws_idle_timeout_ms: 300_000,
             max_connections: 25_000,
+            max_in_flight_requests: 25_000,
             max_tls_handshakes: 256,
             tls_handshake_timeout_ms: 10_000,
         }
@@ -411,6 +436,9 @@ impl Config {
         }
         if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_CONNECTIONS") {
             self.server.max_connections = v;
+        }
+        if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_IN_FLIGHT_REQUESTS") {
+            self.server.max_in_flight_requests = v;
         }
         if let Some(v) = parsed(&get, "CHURUST_SERVER_MAX_TLS_HANDSHAKES") {
             self.server.max_tls_handshakes = v;

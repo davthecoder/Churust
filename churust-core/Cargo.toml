@@ -88,6 +88,9 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 # A real HTTP/2 client for the connection-bound tests. hyper already depends on
 # h2, so this names an existing tree entry rather than adding one.
 h2 = "0.4"
+# Names the `Current` span a test subscriber has to return, which `tracing` does
+# not re-export. Already in the tree through `tracing`.
+tracing-core = { version = "0.1", default-features = false }
 # Hand-written layers in the tower-adapter tests, so those tests check the
 # adapter rather than someone else's middleware.
 tower-layer = "0.3"

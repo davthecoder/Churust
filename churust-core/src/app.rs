@@ -78,6 +78,10 @@ pub struct ServerConfig {
     /// Maximum accepted request body size in bytes; larger bodies get `413`.
     pub max_body_bytes: usize,
     /// Per-request timeout in milliseconds; `0` disables the timeout.
+    ///
+    /// The client gets `408`, but a handler that has started runs to
+    /// completion; see
+    /// [`AppBuilder::request_timeout_ms`].
     pub request_timeout_ms: u64,
     /// Deadline for a client to finish sending its header block; `0` disables.
     pub header_read_timeout_ms: u64,
@@ -106,18 +110,26 @@ pub struct ServerConfig {
     /// Listen backlog.
     pub backlog: u32,
     /// Graceful-shutdown grace period in milliseconds; `0` waits forever.
+    ///
+    /// Blocking work ([`block`](crate::block), `spawn_blocking` or synchronous
+    /// code in a handler) is not cut half way, so it can delay exit past this
+    /// limit. The orchestrator's kill ends it, as does a second `SIGTERM` on
+    /// Unix when the server handles the signals itself.
     pub shutdown_timeout_ms: u64,
     /// What to do with a non-canonical path spelling.
     pub path_policy: crate::path::PathPolicy,
     /// Maximum size of a received HTTP/2 header block, in bytes. The h2
     /// counterpart of `max_headers`, which configures HTTP/1 only.
     pub h2_max_header_list_size: u32,
-    /// Maximum concurrent HTTP/2 streams per connection; `0` removes the limit.
+    /// Maximum concurrent HTTP/2 streams, and running handlers, per
+    /// connection; `0` removes both limits.
     pub h2_max_concurrent_streams: u32,
     /// WebSocket idle bound in milliseconds; `0` disables it (`ws` feature).
     pub ws_idle_timeout_ms: u64,
     /// Maximum simultaneously served connections; `0` means unlimited.
     pub max_connections: usize,
+    /// Maximum handlers running at once across the server; `0` means unlimited.
+    pub max_in_flight_requests: usize,
     /// Maximum TLS handshakes in progress at once; `0` means unlimited.
     pub max_tls_handshakes: usize,
     /// TLS handshake deadline in milliseconds; `0` disables the bound.
@@ -174,6 +186,7 @@ impl Default for ServerConfig {
             h2_max_concurrent_streams: 200,
             ws_idle_timeout_ms: 300_000,
             max_connections: 25_000,
+            max_in_flight_requests: 25_000,
             max_tls_handshakes: 256,
             tls_handshake_timeout_ms: 10_000,
             tls: None,
@@ -279,6 +292,7 @@ impl AppBuilder {
         self.config.h2_max_concurrent_streams = cfg.server.h2_max_concurrent_streams;
         self.config.ws_idle_timeout_ms = cfg.server.ws_idle_timeout_ms;
         self.config.max_connections = cfg.server.max_connections;
+        self.config.max_in_flight_requests = cfg.server.max_in_flight_requests;
         self.config.max_tls_handshakes = cfg.server.max_tls_handshakes;
         self.config.tls_handshake_timeout_ms = cfg.server.tls_handshake_timeout_ms;
         self.config.tls = cfg.tls;
@@ -288,6 +302,15 @@ impl AppBuilder {
     /// Set the per-request timeout in milliseconds (default `30000`). A value of
     /// `0` disables the timeout. Requests exceeding it get `408 Request Timeout`.
     /// Returns `self` for chaining.
+    ///
+    /// The timeout ends the wait, not the handler: one that has started runs to
+    /// completion, so a `408` does not mean nothing happened. Put a deadline on
+    /// the handler's own outgoing calls; one that never returns holds its place
+    /// in [`max_in_flight_requests`](Self::max_in_flight_requests) until the
+    /// process exits.
+    ///
+    /// Until the handler returns its response, the request body must arrive
+    /// within this time too; after that, reading it fails.
     pub fn request_timeout_ms(mut self, ms: u64) -> Self {
         self.config.request_timeout_ms = ms;
         self
@@ -387,6 +410,11 @@ impl AppBuilder {
     ///
     /// Unbounded waiting means one slow request can delay shutdown forever,
     /// which in a container means being killed rather than exiting cleanly.
+    ///
+    /// Blocking work ([`block`](crate::block), `spawn_blocking` or synchronous
+    /// code in a handler) is not cut half way, so it can delay exit past this
+    /// limit. The orchestrator's kill ends it, as does a second `SIGTERM` on
+    /// Unix when the server handles the signals itself.
     pub fn shutdown_timeout_ms(mut self, ms: u64) -> Self {
         self.config.shutdown_timeout_ms = ms;
         self
@@ -418,6 +446,11 @@ impl AppBuilder {
     ///
     /// An h2 connection multiplexes many requests, so this is what stops one
     /// connection from becoming an unbounded amount of concurrent work.
+    ///
+    /// It also caps the handlers one connection has running, which a stream
+    /// reset does not end. A request past that waits for a place, and can get
+    /// `408` without ever starting. `0` lets one connection use the whole
+    /// [`max_in_flight_requests`](Self::max_in_flight_requests) budget.
     pub fn h2_max_concurrent_streams(mut self, n: u32) -> Self {
         self.config.h2_max_concurrent_streams = n;
         self
@@ -444,6 +477,27 @@ impl AppBuilder {
     /// latency instead of as an out-of-memory or out-of-descriptors death.
     pub fn max_connections(mut self, n: usize) -> Self {
         self.config.max_connections = n;
+        self
+    }
+
+    /// Set the maximum number of handlers running at once across the server
+    /// (default `25000`; `0` means unlimited). A request past it is answered
+    /// `503`.
+    ///
+    /// A handler runs to completion even when its client has gone, so this,
+    /// not [`max_connections`](Self::max_connections), bounds the work in
+    /// progress.
+    ///
+    /// A `503` the server answers for this means nothing ran. A `408` or a
+    /// stream reset does not: the handler may have run.
+    ///
+    /// ```
+    /// use churust_core::Churust;
+    /// let app = Churust::server().max_in_flight_requests(1_000).build();
+    /// assert_eq!(app.config().max_in_flight_requests, 1_000);
+    /// ```
+    pub fn max_in_flight_requests(mut self, n: usize) -> Self {
+        self.config.max_in_flight_requests = n;
         self
     }
 
@@ -592,7 +646,7 @@ impl AppBuilder {
     /// let app = Churust::server()
     ///     .routing(|r| {
     ///         r.get("/", |_c: Call| async { "home" });
-    ///         r.post("/echo", |mut c: Call| async move { c.receive_text().await.unwrap_or_default() });
+    ///         r.post("/echo", |mut c: Call| async move { c.receive_text().await });
     ///     })
     ///     .build();
     /// assert_eq!(TestClient::new(app).get("/").send().await.text(), "home");
@@ -653,9 +707,10 @@ impl AppBuilder {
     ///
     /// It does **not** run for a request the server refused to admit: an
     /// oversized `Content-Length`, a message framed both by `Transfer-Encoding`
-    /// and `Content-Length`, or a deadline that expired before the pipeline
-    /// returned anything. Those are answered by the transport as `413`, `400`
-    /// and `408` in plain text, and deliberately so — running the pipeline
+    /// and `Content-Length`, a server already at
+    /// [`max_in_flight_requests`](Self::max_in_flight_requests), or a deadline
+    /// that expired before the pipeline returned anything. Those are answered
+    /// by the transport as `413`, `400`, `503` and `408` in plain text, and deliberately so — running the pipeline
     /// would mean inventing a `Call` for a request that was never accepted, and
     /// every middleware with a side effect (a rate-limit counter, an audit
     /// entry, a session touch) would then record a request the server declined
@@ -805,6 +860,7 @@ impl AppBuilder {
             inner: Arc::new(AppInner {
                 router: self.router,
                 middleware,
+                requests: crate::engine::semaphore(self.config.max_in_flight_requests),
                 config: self.config,
                 state: Arc::new(self.state),
                 extra_binds: self.extra_binds,
@@ -821,6 +877,9 @@ pub(crate) struct AppInner {
     /// slice behind an `Arc` rather than something the pipeline rebuilds.
     middleware: Arc<[Arc<dyn Middleware>]>,
     config: ServerConfig,
+    /// The `max_in_flight_requests` budget. Here so that every listener serving
+    /// a clone of the app draws on the same one.
+    requests: Option<Arc<tokio::sync::Semaphore>>,
     state: Arc<StateMap>,
     /// Carried through from [`AppBuilder::bind`]. `build` used to drop these,
     /// which made `bind` a no-op for everybody who built an [`App`] and then
@@ -864,6 +923,11 @@ impl App {
     /// The resolved [`ServerConfig`] this app was built with.
     pub fn config(&self) -> &ServerConfig {
         &self.inner.config
+    }
+
+    /// The server-wide budget of running handlers; `None` when unlimited.
+    pub(crate) fn requests(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.inner.requests.clone()
     }
 
     /// Decorate a response with the configured

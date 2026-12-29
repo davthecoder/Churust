@@ -52,7 +52,7 @@ async fn main() -> std::io::Result<()> {
 
 ```toml
 [dependencies]
-churust = "0.6"
+churust = "0.7"
 ```
 
 That is all the example above needs. Later examples also use `serde`,
@@ -66,7 +66,7 @@ Plugins and transports are opt-in features on the umbrella crate — depend on
 directly:
 
 ```toml
-churust = { version = "0.6", features = ["full", "ws", "fs", "tls"] }
+churust = { version = "0.7", features = ["full", "ws", "fs", "tls"] }
 ```
 
 | Feature | Pulls in | Gives you |
@@ -91,7 +91,7 @@ churust = { version = "0.6", features = ["full", "ws", "fs", "tls"] }
 Since 0.4.0, `tls`, `http3` and `client-tls` use `aws-lc-rs`, so
 building them needs a C compiler, and cross-compiling takes more setup.
 
-Default features are empty, so a plain `churust = "0.6"` compiles the core
+Default features are empty, so a plain `churust = "0.7"` compiles the core
 engine and nothing else.
 
 Churust crates are released in lockstep on one version number, so
@@ -134,7 +134,7 @@ Churust crates are released in lockstep on one version number, so
 - **Typed app state / DI** — `.state(T)` then extract `State<T>`.
 - **Layered config** — defaults < `churust.toml` < env (`CHURUST_*`) < code DSL.
 - **Secure by default** — security headers on every response, including the
-  `413`s, `400`s and `408`s a transport writes for itself without reaching a
+  `413`s, `400`s, `408`s and `503`s a transport writes for itself without reaching a
   handler; body-size limits; request and header-read timeouts, the latter
   covering a connection from the moment it is accepted rather than from the
   moment a protocol is chosen, so a peer that connects and says nothing is still
@@ -368,7 +368,7 @@ r.get("/echo", |ws: WebSocketUpgrade| async move {
 ```
 
 ```toml
-churust = { version = "0.6", features = ["ws"] }
+churust = { version = "0.7", features = ["ws"] }
 ```
 
 See [`examples/chat`](https://github.com/davthecoder/Churust/tree/main/examples/chat) for an echo endpoint plus a broadcast room.
@@ -401,7 +401,7 @@ paths, symlink escapes) with `404`, and streams the file in chunks. See
 [`examples/static`](https://github.com/davthecoder/Churust/tree/main/examples/static).
 
 ```toml
-churust = { version = "0.6", features = ["fs"] }
+churust = { version = "0.7", features = ["fs"] }
 ```
 
 ## Core concepts
@@ -440,6 +440,7 @@ max_body_bytes = 1048576
 request_timeout_ms = 30000
 keep_alive_ms = 75000          # idle connections; 0 answers and closes
 max_connections = 25000        # connections served at once; 0 is unlimited
+max_in_flight_requests = 25000 # handlers running at once, then 503; 0 is unlimited
 max_tls_handshakes = 256       # much smaller: a handshake is asymmetric work
 tls_handshake_timeout_ms = 10000
 shutdown_timeout_ms = 30000    # bounded drain, so exit is never held hostage

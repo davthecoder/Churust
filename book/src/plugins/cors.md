@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.6", features = ["cors"] }
+churust = { version = "0.7", features = ["cors"] }
 ```
 
 ## Restrictive (recommended for production)

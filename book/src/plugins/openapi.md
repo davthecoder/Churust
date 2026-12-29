@@ -7,7 +7,7 @@ Implies `json`.
 ## Enable
 
 ```toml
-churust = { version = "0.6", features = ["openapi"] }
+churust = { version = "0.7", features = ["openapi"] }
 ```
 
 ## Idea

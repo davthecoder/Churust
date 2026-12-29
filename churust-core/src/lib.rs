@@ -91,6 +91,7 @@ pub use app::{App, AppBuilder, Churust, Plugin, ServerConfig};
 pub mod engine;
 #[cfg(feature = "tls")]
 mod handshake;
+mod run;
 
 /// Security response headers applied by default. See [`SecurityHeaders`].
 pub mod security;
@@ -144,6 +145,11 @@ pub use guard::{BoxGuard, Guard};
 ///
 /// A panic inside `f` becomes a `500` rather than taking down the worker,
 /// matching how a panicking handler is already treated.
+///
+/// Once started, `f` cannot be cancelled, so it can delay shutdown past
+/// `shutdown_timeout_ms`: it is let finish rather than cut half way. The
+/// orchestrator's kill ends it, as does a second `SIGTERM` on Unix when the
+/// server handles the signals itself.
 pub async fn block<F, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> T + Send + 'static,

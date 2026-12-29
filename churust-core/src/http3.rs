@@ -242,6 +242,8 @@ fn server_config_from_pem_with_limits(
 
 /// Serve `app` over HTTP/3 on `addr` until the process ends.
 ///
+/// A handler that has started runs to completion, whatever the client does.
+///
 /// The transport bounds come from the app: `keep_alive_ms` becomes the QUIC idle
 /// timeout and `h2_max_concurrent_streams` the per-connection request limit, so
 /// lowering either bounds this transport too and not only TCP.
@@ -441,6 +443,9 @@ async fn serve_connection(
     // a header block at all, where the TCP engine caps HTTP/1 headers by count
     // and HTTP/2 by encoded size. Reuse the HTTP/2 knob: it asks the same
     // question of the same kind of header block.
+    // Kept beside h3, which takes the connection over, to see it close.
+    let quic = connection.clone();
+
     let mut h3 = h3::server::builder()
         .max_field_section_size(app.config().h2_max_header_list_size as u64)
         .build(h3_quinn::Connection::new(connection))
@@ -477,10 +482,16 @@ async fn serve_connection(
     // resolver, or a documented reset that reports the id — this becomes a small
     // change and should be made.
 
+    // Handlers this connection may have running. The QUIC stream limit is not
+    // enough: a `408` releases the stream while its handler goes on.
+    let handlers = crate::engine::semaphore(app.config().h2_max_concurrent_streams as usize);
+
     loop {
         match h3.accept().await {
             Ok(Some(resolver)) => {
                 let app = app.clone();
+                let handlers = handlers.clone();
+                let quic = quic.clone();
                 // One task per request: h3 multiplexes streams on one
                 // connection, so serving them in sequence would make a slow
                 // handler block every other request on that connection.
@@ -517,7 +528,8 @@ async fn serve_connection(
                             return;
                         }
                     };
-                    if let Err(e) = serve_request(app, request, stream, peer).await {
+                    if let Err(e) = serve_request(app, request, stream, peer, handlers, quic).await
+                    {
                         tracing::debug!(error = %e, "http3 request failed");
                     }
                 });
@@ -535,6 +547,8 @@ async fn serve_request<S>(
     request: Request<()>,
     mut stream: h3::server::RequestStream<S, Bytes>,
     peer: SocketAddr,
+    handlers: Option<Arc<tokio::sync::Semaphore>>,
+    connection: quinn::Connection,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     S: h3::quic::BidiStream<Bytes>,
@@ -582,9 +596,36 @@ where
     // the body is the attacker-controlled phase — a client can dribble one byte
     // and stop — and wrapping only the handler left exactly that phase
     // unbounded, which the TCP path does not do.
-    let timeout_ms = app.config().request_timeout_ms;
-    let deadline = (timeout_ms > 0)
-        .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+    let deadline = crate::run::deadline(app.config().request_timeout_ms);
+
+    // The connection's own place first, and before the body is read: the app has
+    // then not read a queued request's body (quinn still buffers it), and one
+    // its client resets meanwhile fails that read and never starts. h3 does not
+    // report a STOP_SENDING, so a client that only stops listening after its
+    // upload arrived is not seen.
+    let place = match handlers {
+        Some(handlers) => {
+            let wait = async {
+                match deadline {
+                    Some(at) => tokio::time::timeout_at(at, handlers.acquire_owned()).await,
+                    None => Ok(handlers.acquire_owned().await),
+                }
+            };
+            let waited = tokio::select! {
+                // A closed connection has no one left to answer.
+                _ = connection.closed() => return Ok(()),
+                waited = wait => waited,
+            };
+            match waited {
+                // Only fails on a closed semaphore, and nothing closes these.
+                Ok(place) => place.ok(),
+                Err(_) => {
+                    return send_status(&app, &mut stream, http::StatusCode::REQUEST_TIMEOUT).await;
+                }
+            }
+        }
+        None => None,
+    };
 
     let read = async { read_body(&mut stream, max_body, declared).await };
     let read = match deadline {
@@ -620,7 +661,7 @@ where
         // fully-formed request".
         //
         // The part that matters most is above this line rather than in it: we
-        // return before `process_with_extensions`, so the handler never runs
+        // return before the handler is spawned, so the handler never runs
         // and never commits half a payload. Refusing the stream is the report;
         // not dispatching is the fix.
         // A 400 rather than a stream error, and rather than the reset the arm
@@ -675,24 +716,36 @@ where
         }
     }
 
-    let process = app.process_with_extensions(
+    let total = match app.requests().map(|r| r.try_acquire_owned()) {
+        Some(Ok(total)) => Some(total),
+        Some(Err(_)) => {
+            crate::engine::warn_full();
+            return send_status(&app, &mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await;
+        }
+        None => None,
+    };
+
+    let call = crate::call::Call::new(
         parts.method.clone(),
         normalise_uri(&parts.uri, &parts.method),
         headers,
         body,
-        extensions,
     );
+    // It may have closed while the body was read, or as the place came free.
+    if connection.close_reason().is_some() {
+        return Ok(());
+    }
 
-    // The remainder of the same budget, so the whole exchange is bounded once
-    // rather than the body and the handler each getting a full allowance.
-    let response = match deadline {
-        None => process.await,
-        Some(at) => match tokio::time::timeout_at(at, process).await {
-            Ok(res) => res,
-            Err(_) => crate::response::Response::text("Request Timeout")
-                .with_status(http::StatusCode::REQUEST_TIMEOUT),
-        },
-    };
+    // On a task of its own, so that neither the client leaving nor the deadline
+    // stops the handler. `Err` has not been through the pipeline; `send_response`
+    // hardens it.
+    let process = app.clone().process_call(call, extensions);
+    let response = crate::run::run(process, deadline, (place, total))
+        .await
+        .unwrap_or_else(|status| {
+            crate::response::Response::text(status.canonical_reason().unwrap_or_default())
+                .with_status(status)
+        });
 
     send_response(&app, &mut stream, response, parts.method == Method::HEAD).await
 }
@@ -757,10 +810,13 @@ enum BodyRefused {
 /// cost is memory: one `max_body_bytes` per in-flight request.
 ///
 /// That cost is bounded rather than removed. `TransportLimits::max_streams`
-/// caps the requests a connection may have in flight, so the ceiling is
-/// `max_body_bytes × h2_max_concurrent_streams × max_connections` and every
-/// term is configurable; a declared oversize is refused in `serve_request`
-/// before a byte is buffered.
+/// caps the requests a connection may have in flight, so bodies still being
+/// collected come to at most
+/// `max_body_bytes × h2_max_concurrent_streams × max_connections`. A handler can
+/// keep its body after its connection has ended, so what handlers hold is
+/// bounded by `max_in_flight_requests × max_body_bytes` instead. Every term is
+/// configurable, and a declared oversize is refused in `serve_request` before a
+/// byte is buffered.
 ///
 /// Converting this to a stream would level the two transports down to the
 /// weaker guarantee. If the asymmetry is worth closing, close it the other way.

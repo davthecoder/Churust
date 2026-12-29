@@ -145,16 +145,19 @@ fn the_new_limits_are_configurable_through_the_environment() {
     let mut cfg = churust_core::Config::default();
     cfg.apply_env(|k| match k {
         "CHURUST_SERVER_MAX_CONNECTIONS" => Some("4096".into()),
+        "CHURUST_SERVER_MAX_IN_FLIGHT_REQUESTS" => Some("7".into()),
         "CHURUST_SERVER_MAX_TLS_HANDSHAKES" => Some("32".into()),
         "CHURUST_SERVER_TLS_HANDSHAKE_TIMEOUT_MS" => Some("2500".into()),
         _ => None,
     });
     assert_eq!(cfg.server.max_connections, 4096);
+    assert_eq!(cfg.server.max_in_flight_requests, 7);
     assert_eq!(cfg.server.max_tls_handshakes, 32);
     assert_eq!(cfg.server.tls_handshake_timeout_ms, 2500);
 
     let app = Churust::server().with_config(cfg).build();
     assert_eq!(app.config().max_connections, 4096);
+    assert_eq!(app.config().max_in_flight_requests, 7);
     assert_eq!(app.config().max_tls_handshakes, 32);
     assert_eq!(app.config().tls_handshake_timeout_ms, 2500);
 }

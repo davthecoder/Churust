@@ -13,6 +13,55 @@ are released together, so every entry below applies to the whole set.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-29
+
+### Deprecated
+
+- `Call::receive_bytes`: a read that fails looks like an empty body. Use
+  `try_receive_bytes`, which returns the error.
+
+### Changed
+
+- **Breaking:** a handler that has started now runs to completion. A client
+  disconnect, a stream reset or `request_timeout_ms` no longer drops it at its
+  current `await`, on any listener. Graceful shutdown waits for such handlers,
+  within `shutdown_timeout_ms`. Put a deadline on your own outgoing calls: a
+  handler that never returns holds its place until the process exits.
+- **Breaking:** there are two exceptions to running to completion. A handler
+  still running after `shutdown_timeout_ms` is cut when the runtime ends; the
+  default equals that of `request_timeout_ms`, so set it above your longest
+  handler. HTTP/3 has no graceful shutdown, so a deploy can cut a handler there:
+  do not serve payment routes over HTTP/3 yet. Payment work needs idempotency
+  keys or a durable record either way.
+- **Breaking:** a `408` no longer means nothing happened. The handler may still
+  be running and may finish its work; a rate-limited warning is logged.
+- **Breaking:** new setting `max_in_flight_requests`, default `25000` (`0` is
+  unlimited). A request that arrives while that many handlers are running gets
+  `503`.
+- **Breaking:** `max_connections` no longer bounds the handlers running. If it
+  protected a pool (database connections, for one), set
+  `max_in_flight_requests`.
+- **Breaking:** `h2_max_concurrent_streams` also caps the handlers one connection
+  has running, which a stream reset does not end. A request past it waits, and
+  can get `408` without ever starting.
+- **Breaking:** while the handler runs, the request body must arrive within
+  `request_timeout_ms`; after that, reading it fails. A response returned in
+  time lifts the limit, so a streaming response can go on reading the body.
+  Once the `408` is sent, the unread body is dropped.
+- **Breaking:** a handler that uses `receive_bytes`, or `receive_text` with
+  `unwrap_or_default`, now resumes with an empty body when the client stalls past
+  the timeout, and acts on it. Use `try_receive_bytes`, or propagate the error
+  of `receive_text`.
+- **Breaking:** a `408` sent by the server closes an HTTP/1 connection.
+- **Breaking:** a request body that failed to read stays failed: a later
+  `try_receive_bytes`, `try_receive_text` or `body_stream` reports the error
+  instead of an empty body.
+- **Breaking:** blocking work (`block`, `spawn_blocking` or synchronous code in a
+  handler) is not cut half way, so it can delay exit past `shutdown_timeout_ms`.
+- **Breaking:** `TestClient` runs the handler on another task, so a task-local
+  set around `send()` is not seen by the handler, and `send` needs a Tokio
+  runtime.
+
 ## [0.6.0] - 2026-12-29
 
 ### Security
@@ -1717,7 +1766,8 @@ First public release.
   panicking handler returns 500 rather than killing the server), and no version
   banner.
 
-[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/davthecoder/Churust/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/davthecoder/Churust/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/davthecoder/Churust/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/davthecoder/Churust/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/davthecoder/Churust/compare/v0.4.1...v0.5.0

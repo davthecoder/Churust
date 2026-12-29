@@ -89,6 +89,16 @@ enum RequestBody {
     /// `Sync`, and handler bounds require `Sync`; the mutex is uncontended
     /// because the stream is taken exactly once.
     Stream(std::sync::Mutex<Option<BodyStream>>),
+    /// A read that did not deliver the body: every later one reports the same
+    /// status, so a failure is never mistaken for an empty body.
+    Failed(StatusCode),
+    /// Handed out by [`Call::body_stream`], which records here a failure its
+    /// reader met.
+    Taken(Arc<std::sync::OnceLock<StatusCode>>),
+}
+
+fn failed(status: StatusCode) -> Error {
+    Error::new(status, "request body could not be read")
 }
 
 impl std::fmt::Debug for RequestBody {
@@ -96,6 +106,8 @@ impl std::fmt::Debug for RequestBody {
         match self {
             RequestBody::Buffered(b) => write!(f, "Buffered({} bytes)", b.len()),
             RequestBody::Stream(_) => f.write_str("Stream"),
+            RequestBody::Failed(status) => write!(f, "Failed({status})"),
+            RequestBody::Taken(_) => f.write_str("Taken"),
         }
     }
 }
@@ -550,11 +562,18 @@ impl Call {
     /// bytes. A handler built on this answers `200` with whatever an empty body
     /// produces, where the caller should have seen `413 Payload Too Large`.
     ///
-    /// Use [`try_receive_bytes`](Call::try_receive_bytes) and let `?` turn the
-    /// failure into the right status. This method is kept for the case where
-    /// the distinction genuinely does not matter.
+    /// That includes a body cut off by the client or by
+    /// `request_timeout_ms`: it too yields empty here. Code that handles money,
+    /// or anything else that must not act on a missing body, has to use
+    /// [`try_receive_bytes`](Call::try_receive_bytes).
+    ///
+    /// Deprecated: use [`try_receive_bytes`](Call::try_receive_bytes) and let
+    /// `?` turn the failure into the right status. Where an empty body really
+    /// is acceptable, say so at the call site with
+    /// `try_receive_bytes().await.unwrap_or_default()`.
     ///
     /// ```
+    /// # #![allow(deprecated)]
     /// use churust_core::Call;
     /// use http::{HeaderMap, Method};
     /// use bytes::Bytes;
@@ -564,6 +583,10 @@ impl Call {
     /// assert!(call.receive_bytes().await.is_empty()); // already consumed
     /// # });
     /// ```
+    #[deprecated(
+        since = "0.7.0",
+        note = "a failed read looks like an empty body; use `try_receive_bytes`"
+    )]
     pub async fn receive_bytes(&mut self) -> Bytes {
         self.try_receive_bytes().await.unwrap_or_default()
     }
@@ -600,6 +623,7 @@ impl Call {
         match std::mem::replace(&mut self.body, RequestBody::Buffered(Bytes::new())) {
             RequestBody::Buffered(b) => {
                 if b.len() > max {
+                    self.body = RequestBody::Failed(StatusCode::PAYLOAD_TOO_LARGE);
                     return Err(Error::new(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "request body too large",
@@ -612,11 +636,17 @@ impl Call {
                     return Ok(Bytes::new());
                 };
                 use futures_util::StreamExt;
+                // Failed until proven whole, so that a caller who abandons this
+                // read part-way does not find an empty body afterwards.
+                self.body = RequestBody::Failed(StatusCode::BAD_REQUEST);
                 let mut buf = bytes::BytesMut::new();
                 while let Some(chunk) = s.next().await {
-                    let chunk = chunk?;
+                    let chunk = chunk.inspect_err(|e| {
+                        self.body = RequestBody::Failed(e.status());
+                    })?;
                     // Check before extending, so the allocation never happens.
                     if buf.len().saturating_add(chunk.len()) > max {
+                        self.body = RequestBody::Failed(StatusCode::PAYLOAD_TOO_LARGE);
                         return Err(Error::new(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "request body too large",
@@ -624,7 +654,20 @@ impl Call {
                     }
                     buf.extend_from_slice(&chunk);
                 }
+                self.body = RequestBody::Buffered(Bytes::new());
                 Ok(buf.freeze())
+            }
+            RequestBody::Failed(status) => {
+                self.body = RequestBody::Failed(status);
+                Err(failed(status))
+            }
+            RequestBody::Taken(failure) => {
+                let status = failure.get().copied();
+                self.body = RequestBody::Taken(failure);
+                match status {
+                    Some(status) => Err(failed(status)),
+                    None => Ok(Bytes::new()),
+                }
             }
         }
     }
@@ -649,10 +692,29 @@ impl Call {
                     Box::pin(futures_util::stream::once(async move { Ok(b) }))
                 }
                 RequestBody::Buffered(_) => return None,
+                RequestBody::Failed(status) => {
+                    self.body = RequestBody::Failed(status);
+                    Box::pin(futures_util::stream::once(
+                        async move { Err(failed(status)) },
+                    ))
+                }
+                RequestBody::Taken(failure) => {
+                    let status = failure.get().copied();
+                    self.body = RequestBody::Taken(failure);
+                    let status = status?;
+                    Box::pin(futures_util::stream::once(
+                        async move { Err(failed(status)) },
+                    ))
+                }
             };
-        let Some(crate::extract::RouteBodyLimit(max)) = self.get() else {
-            return Some(stream);
-        };
+        let max = self
+            .get::<crate::extract::RouteBodyLimit>()
+            .map_or(usize::MAX, |crate::extract::RouteBodyLimit(n)| n);
+        // A body already failed stays as it is; any other one reports back.
+        let failure = Arc::new(std::sync::OnceLock::new());
+        if !matches!(self.body, RequestBody::Failed(_)) {
+            self.body = RequestBody::Taken(failure.clone());
+        }
 
         // The engine enforces the server-wide cap, so this only ever tightens.
         // Counting keeps the streaming property: a body is refused at the byte
@@ -660,15 +722,20 @@ impl Call {
         use futures_util::StreamExt;
         let mut seen = 0usize;
         Some(Box::pin(stream.map(move |chunk| {
-            let bytes = chunk?;
-            seen += bytes.len();
-            if seen > max {
-                return Err(Error::new(
-                    http::StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                ));
-            }
-            Ok(bytes)
+            chunk
+                .and_then(|bytes| {
+                    seen = seen.saturating_add(bytes.len());
+                    if seen > max {
+                        return Err(Error::new(
+                            http::StatusCode::PAYLOAD_TOO_LARGE,
+                            "request body too large",
+                        ));
+                    }
+                    Ok(bytes)
+                })
+                .inspect_err(|e| {
+                    let _ = failure.set(e.status());
+                })
         })))
     }
 
@@ -930,5 +997,27 @@ mod tests {
         assert!(c.get::<User>().is_none());
         c.insert(User(7));
         assert_eq!(c.get::<User>(), Some(User(7)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_body_stream_is_not_an_empty_body() {
+        use futures_util::StreamExt;
+
+        let chunks: BodyStream = Box::pin(futures_util::stream::once(async {
+            Err(Error::new(StatusCode::REQUEST_TIMEOUT, "late"))
+        }));
+        let mut c = Call::new(
+            Method::POST,
+            "/".parse().unwrap(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .with_body_stream(chunks);
+        let mut body = c.body_stream().expect("a body");
+        assert!(body.next().await.expect("an item").is_err());
+        let again = c.try_receive_bytes().await.map_err(|e| e.status());
+        assert_eq!(again, Err(StatusCode::REQUEST_TIMEOUT));
+        let mut body = c.body_stream().expect("the failure");
+        assert!(body.next().await.expect("an item").is_err());
     }
 }

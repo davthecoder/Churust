@@ -56,7 +56,7 @@ async fn buffering_extractors_still_work() {
         .routing(|r| {
             r.post("/echo", |c: churust_core::Call| async move {
                 let mut c = c;
-                String::from_utf8(c.receive_bytes().await.to_vec()).unwrap_or_default()
+                c.receive_text().await
             });
         })
         .build();

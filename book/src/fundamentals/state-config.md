@@ -48,6 +48,7 @@ max_body_bytes = 1048576
 request_timeout_ms = 30000
 keep_alive_ms = 75000
 max_connections = 25000
+max_in_flight_requests = 25000
 max_tls_handshakes = 256
 tls_handshake_timeout_ms = 10000
 shutdown_timeout_ms = 30000

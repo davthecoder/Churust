@@ -29,7 +29,7 @@ See [Configuration keys](../reference/config.md).
 | --- | --- |
 | TLS | Terminate at reverse proxy **or** [in process](#tls-in-process) |
 | Logs | [`tracing` subscriber](#observability) → stdout; ship to your aggregator |
-| Health | A cheap `GET /health` or `/ready` route |
+| Health | A cheap `GET /health` or `/ready` route; see [health checks](#health-checks-and-proxies) |
 | Graceful stop | SIGTERM or Ctrl-C drains; keep `shutdown_timeout_ms` (default 30 s) under the orchestrator's grace period (`docker stop` waits 10 s) |
 | Connections | Tune the [limits](#limits-and-timeouts) for your traffic |
 
@@ -62,6 +62,7 @@ key; see [Configuration keys](../reference/config.md).
 | `keep_alive_ms` | 75000 | Idle connection |
 | `write_timeout_ms` | 30000 | A response the client is not reading |
 | `max_connections` | 25000 | Concurrent connections |
+| `max_in_flight_requests` | 25000 | Handlers running at once, then `503` |
 | `backlog` | 1024 | Accept queue |
 | `max_tls_handshakes` | 256 | Concurrent TLS handshakes |
 | `tls_handshake_timeout_ms` | 10000 | TLS handshake, queueing included |
@@ -72,8 +73,42 @@ key; see [Configuration keys](../reference/config.md).
 | `ws_max_message_bytes` | 4194304 | WebSocket message |
 | `ws_idle_timeout_ms` | 300000 | Silent WebSocket |
 
+`h2_max_concurrent_streams` also caps the handlers one connection has running,
+which a stream reset does not end. A request past that waits, and can get `408`
+without ever starting. `0` lets one connection use the whole
+`max_in_flight_requests` budget. A `503` for a full server means nothing ran; a
+`408` or a reset may mean the handler ran.
+
+A handler that has started runs to completion, whatever the client does. So a
+`408` does not mean nothing happened: check before repeating a request that has
+side effects. Put a deadline on the handler's outgoing calls (database, other
+services), because one that never returns holds its place until the process
+exits.
+
+There are two exceptions to running to completion, so payment work needs
+idempotency keys or a durable record:
+
+- A handler still running after `shutdown_timeout_ms` is cut when the runtime
+  ends. The default equals that of `request_timeout_ms`; set it above your
+  longest handler.
+- HTTP/3 has no graceful shutdown, so a deploy can cut a handler there. Do not
+  serve payment routes over HTTP/3 yet.
+
 `host` (`127.0.0.1`), `port` (`8080`) and `path_policy` (`strict`) complete the
 section. Keep `max_connections` below the process file descriptor limit.
+
+## Health checks and proxies
+
+A full server answers `503`, which suits a readiness check and not a liveness
+one: restarting a busy process cuts its handlers. Serve liveness from a separate
+small `App` on its own port (not a clone, since clones share the cap).
+Rate-limit slow routes, so that they cannot take every place.
+
+Behind a proxy that speaks HTTP/2 to the server, many clients share one
+connection. Abandoned requests use up that connection's
+`h2_max_concurrent_streams` places until their handlers end, and after a client
+reset an unread body can stall other uploads on it. Raise the cap, or use
+HTTP/1.1 between the proxy and the server.
 
 ## A known limit: floods of stalled TLS handshakes
 

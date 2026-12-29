@@ -7,9 +7,9 @@ get without turning on optional features.
 
 | Control | Behavior |
 | --- | --- |
-| Security headers | Applied on every response, including transport-written `413` / `400` / `408` |
+| Security headers | Applied on every response, including transport-written `413` / `400` / `408` / `503` |
 | Body size limits | `max_body_bytes` bounds every request |
-| Request timeouts | Bound handler work |
+| Request timeouts | Bound the client's wait and the reading of its body, not handler work: use `max_in_flight_requests` and deadlines on outgoing calls |
 | Header-read timeouts | From **accept**, not only after protocol selection (slow-loris) |
 | Header / path-depth caps | Limit parser work |
 | Panic isolation | Panicking handler → `500`; process keeps serving |

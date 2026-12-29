@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust = { version = "0.6", features = ["full"] }   # includes json, logging, cors, auth
+//! churust = { version = "0.7", features = ["full"] }   # includes json, logging, cors, auth
 //! serde   = { version = "1", features = ["derive"] }
 //! ```
 //!
@@ -70,6 +70,9 @@ async fn main() -> std::io::Result<()> {
     Churust::server()
         .host("127.0.0.1")
         .port(8080)
+        // Handlers running at once, then `503`. A handler runs to completion
+        // even if its client leaves, so this bounds the work in progress.
+        .max_in_flight_requests(1_000)
         .state(Store {
             notes: Mutex::new(Vec::new()),
         })

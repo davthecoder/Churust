@@ -142,9 +142,7 @@ impl<'c> TestRequest<'c> {
     /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
     /// let app = Churust::server()
     ///     .routing(|r| {
-    ///         r.post("/echo", |mut c: Call| async move {
-    ///             c.receive_text().await.unwrap_or_default()
-    ///         });
+    ///         r.post("/echo", |mut c: Call| async move { c.receive_text().await });
     ///     })
     ///     .build();
     /// let res = TestClient::new(app).post("/echo").body("ping").send().await;
@@ -158,6 +156,10 @@ impl<'c> TestRequest<'c> {
 
     /// Run the request through the application pipeline and return the
     /// [`TestResponse`], consuming the builder.
+    ///
+    /// As on the server, the handler runs on a task of its own: it needs a
+    /// Tokio runtime, it does not see task-locals set around this call, and it
+    /// runs to completion even when the answer is `408`.
     ///
     /// # Panics
     ///
@@ -179,15 +181,18 @@ impl<'c> TestRequest<'c> {
         let res = if self.body.len() > max_body {
             refusal(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large")
         } else {
-            let process = app.process(self.method, uri, self.headers, self.body);
-            if timeout_ms == 0 {
-                process.await
-            } else {
-                let limit = std::time::Duration::from_millis(timeout_ms);
-                tokio::time::timeout(limit, process)
+            let deadline = crate::run::deadline(timeout_ms);
+            let owned = app.clone();
+            let process = async move {
+                owned
+                    .process(self.method, uri, self.headers, self.body)
                     .await
-                    .unwrap_or_else(|_| refusal(StatusCode::REQUEST_TIMEOUT, "Request Timeout"))
-            }
+            };
+            crate::run::run(process, deadline, ())
+                .await
+                .unwrap_or_else(|status| {
+                    refusal(status, status.canonical_reason().unwrap_or_default())
+                })
         };
         let status = res.status;
         let headers = res.headers;

@@ -52,7 +52,7 @@ internal details from `Display` by default.
 ## Transport-level errors
 
 Security headers and limits apply even when a handler never runs — for example
-`413` (body too large), `400`, and `408` produced by the transport. See
+`413` (body too large), `400`, `408` and `503` produced by the transport. See
 [Security defaults](../reference/security.md).
 
 ## Correct HTTP semantics
