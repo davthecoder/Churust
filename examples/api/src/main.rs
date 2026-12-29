@@ -31,7 +31,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! churust = { version = "0.5", features = ["full"] }   # includes json, logging, cors, auth
+//! churust = { version = "0.6", features = ["full"] }   # includes json, logging, cors, auth
 //! serde   = { version = "1", features = ["derive"] }
 //! ```
 //!

@@ -6,9 +6,9 @@
 ## Enable
 
 ```toml
-churust = { version = "0.5", features = ["client"] }
+churust = { version = "0.6", features = ["client"] }
 # HTTPS:
-churust = { version = "0.5", features = ["client-tls"] }
+churust = { version = "0.6", features = ["client-tls"] }
 ```
 
 ## Overview

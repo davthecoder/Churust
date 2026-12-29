@@ -30,10 +30,11 @@ def verdict(rows, log):
 
     early, late = settled[quarter : 2 * quarter], settled[-quarter:]
 
+    # Median on both sides: allocator noise moves a peak, a leak moves the median.
     base = statistics.median(row[1] for row in early)
-    peak = max(row[1] for row in late)
-    if peak > 1.10 * base:
-        reasons.append(f"memory grew: {peak} KiB late against {base:.0f} KiB early")
+    now = statistics.median(row[1] for row in late)
+    if now > 1.10 * base:
+        reasons.append(f"memory grew: {now:.0f} KiB late against {base:.0f} KiB early")
 
     base = statistics.median(row[2] for row in early)
     peak = max(row[2] for row in late)

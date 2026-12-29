@@ -5,7 +5,7 @@
 ## Enable
 
 ```toml
-churust = { version = "0.5", features = ["tls"] }
+churust = { version = "0.6", features = ["tls"] }
 ```
 
 ## Config file
