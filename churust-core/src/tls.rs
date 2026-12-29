@@ -65,6 +65,14 @@ fn default_alpn() -> Vec<Vec<u8>> {
     vec![b"h2".to_vec(), b"http/1.1".to_vec()]
 }
 
+/// The client's verified chain, copied once so its requests can share it.
+pub(crate) fn peer_chain<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
+) -> Option<crate::call::PeerCertificates> {
+    let chain = stream.get_ref().1.peer_certificates()?;
+    Some(crate::call::PeerCertificates(chain.into()))
+}
+
 /// Build a [`TlsAcceptor`] from a PEM certificate chain and private key on disk.
 ///
 /// Reads the certificate chain from `cert_path` and the private key from

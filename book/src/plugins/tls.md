@@ -39,7 +39,59 @@ Churust re-exports, so the versions match. Every TCP entry point uses it.
 - An empty `alpn_protocols` becomes `h2`, `http/1.1`. A non-empty list is kept.
 - Serving fails if the list names another protocol, if early data is enabled, or
   if `.tls(..)` or `[tls]` is also set.
-- Handlers cannot read which client certificate was presented.
+
+### Who connected
+
+With a client verifier, `call.peer_certificates()` returns the chain the client
+presented: DER, leaf first, the same for every request on the connection. It is
+`None` without a certificate, over plain TCP, over HTTP/3 and for a
+`TestClient` request. No header can set it. Nothing is parsed; compare the DER,
+or parse it with the X.509 library of your choice.
+
+Know what it proves:
+
+- It is only as trustworthy as your verifier. An accept-all verifier reports
+  identities nobody has proved. With `allow_unauthenticated()`, anonymous
+  clients are served too, so refuse `None` wherever identity matters.
+- It reflects the handshake. Revoking or rotating a certificate does not affect
+  open connections. A resumed session reports the chain from its original
+  handshake and does not run the verifier again.
+
+```rust
+use async_trait::async_trait;
+use churust_core::rustls::pki_types::CertificateDer;
+use churust_core::{rustls, App, Call, Churust, Middleware, Next, Response};
+use http::StatusCode;
+use std::sync::Arc;
+
+/// Admits the listed client certificates and nobody else.
+pub struct Only(pub Vec<CertificateDer<'static>>);
+
+#[async_trait]
+impl Middleware for Only {
+    async fn handle(&self, call: Call, next: Next) -> Response {
+        match call.peer_certificates().and_then(<[_]>::first) {
+            Some(leaf) if self.0.contains(leaf) => next.run(call).await,
+            _ => Response::text("forbidden").with_status(StatusCode::FORBIDDEN),
+        }
+    }
+}
+
+pub fn app(config: rustls::ServerConfig, payers: Vec<CertificateDer<'static>>) -> App {
+    Churust::server()
+        .tls_config(Arc::new(config))
+        .routing(|r| {
+            r.route("/payments", |r| {
+                r.intercept(Only(payers));
+                r.post("/", |_c: Call| async { "accepted" });
+            });
+        })
+        .build()
+}
+```
+
+In a test, supply a chain by putting a `PeerCertificates` in the extensions
+given to `App::process_with_extensions`.
 
 ### Certificate rotation
 

@@ -79,6 +79,15 @@ impl Params {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerAddr(pub std::net::SocketAddr);
 
+/// The certificate chain a client presented in the TLS handshake, DER, leaf
+/// first. Seeded by the engine; read it with [`Call::peer_certificates`].
+///
+/// Public so a test can supply one through
+/// [`App::process_with_extensions`](crate::App::process_with_extensions).
+#[cfg(feature = "tls")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerCertificates(pub Arc<[rustls::pki_types::CertificateDer<'static>]>);
+
 /// A request body still arriving, as a stream of chunks.
 pub type BodyStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes>> + Send + 'static>>;
@@ -181,6 +190,9 @@ pub struct Call {
     /// allocation and free per request to carry sixteen bytes the `Call`
     /// could hold directly.
     peer: Option<std::net::SocketAddr>,
+    /// Shared by every call on one connection.
+    #[cfg(feature = "tls")]
+    peer_certificates: Option<PeerCertificates>,
     extensions: http::Extensions,
     /// Raised when a panic is turned into this request's response, for the
     /// middleware that must then commit nothing.
@@ -210,6 +222,8 @@ impl Call {
             // was to be dropped unread.
             state: None,
             peer: None,
+            #[cfg(feature = "tls")]
+            peer_certificates: None,
             extensions: http::Extensions::new(),
         }
     }
@@ -217,6 +231,12 @@ impl Call {
     /// Record the socket this call arrived on. Engine use.
     pub(crate) fn set_peer(&mut self, peer: std::net::SocketAddr) {
         self.peer = Some(peer);
+    }
+
+    /// Record who the handshake said this connection is. Engine use.
+    #[cfg(feature = "tls")]
+    pub(crate) fn set_peer_certificates(&mut self, chain: Option<PeerCertificates>) {
+        self.peer_certificates = chain;
     }
 
     /// The request HTTP method.
@@ -472,6 +492,29 @@ impl Call {
         self.peer.or_else(|| self.get::<PeerAddr>().map(|p| p.0))
     }
 
+    /// The client's TLS certificate chain (mutual TLS), DER, leaf first.
+    ///
+    /// `None` without a client certificate, over plain TCP or a Unix socket,
+    /// over HTTP/3, and for a `TestClient` request. No request header can set
+    /// it.
+    ///
+    /// The chain is only as trustworthy as the verifier given to
+    /// [`tls_config`](crate::AppBuilder::tls_config): one that accepts any
+    /// certificate reports unproven identities, and one that allows anonymous
+    /// clients makes `None` an ordinary case to refuse. It is what the
+    /// handshake established (the original one, for a resumed session), so
+    /// revocation or rotation does not change it on an open connection.
+    ///
+    /// Nothing is parsed: compare the DER, or parse it yourself.
+    #[cfg(feature = "tls")]
+    pub fn peer_certificates(&self) -> Option<&[rustls::pki_types::CertificateDer<'static>]> {
+        self.peer_certificates
+            .as_ref()
+            .or_else(|| self.extensions.get::<PeerCertificates>())
+            .map(|chain| &*chain.0)
+            .filter(|chain| !chain.is_empty())
+    }
+
     /// The value of request cookie `name`, percent-decoded.
     ///
     /// ```
@@ -513,6 +556,10 @@ impl Call {
         c.params = self.params.clone();
         c.state = self.state.clone();
         c.peer = self.peer;
+        #[cfg(feature = "tls")]
+        {
+            c.peer_certificates = self.peer_certificates.clone();
+        }
         c.extensions = self.extensions.clone();
         c.path = self.path.clone();
         c.panicked = self.panicked.clone();

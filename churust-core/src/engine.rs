@@ -305,6 +305,7 @@ where
                                 peer,
                             );
                             if let Some(tls) = tls.await {
+                                let peer = Peer::tls(peer, &tls);
                                 serve_stream(app, tls, conn_cfg, peer, token, slot).await;
                             }
                         });
@@ -1741,6 +1742,7 @@ fn worker_loop(
                                 acceptor, stream, handshakes, deadline, peer,
                             );
                             if let Some(tls) = tls.await {
+                                let peer = Peer::tls(peer, &tls);
                                 serve_stream(app, tls, cfg, peer, token, slot).await;
                             }
                         });
@@ -2021,16 +2023,44 @@ async fn unlink_if_stale(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Who is on the other end: fixed for a connection, handed to every request.
+#[derive(Clone)]
+struct Peer {
+    addr: std::net::SocketAddr,
+    #[cfg(feature = "tls")]
+    chain: Option<crate::call::PeerCertificates>,
+}
+
+impl Peer {
+    #[cfg(feature = "tls")]
+    fn tls<S>(addr: std::net::SocketAddr, stream: &tokio_rustls::server::TlsStream<S>) -> Self {
+        let chain = crate::tls::peer_chain(stream);
+        Self { addr, chain }
+    }
+}
+
+impl From<std::net::SocketAddr> for Peer {
+    fn from(addr: std::net::SocketAddr) -> Self {
+        Self {
+            addr,
+            #[cfg(feature = "tls")]
+            chain: None,
+        }
+    }
+}
+
 async fn serve_stream<S>(
     app: App,
     stream: S,
     cfg: ConnSettings,
-    peer: std::net::SocketAddr,
+    peer: impl Into<Peer>,
     token: DrainToken,
     slot: ConnSlot,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let peer: Peer = peer.into();
+    let addr = peer.addr;
     // Taken as the raw stream rather than as an already-wrapped `TokioIo` so
     // the preface sniffing can be watched underneath it — see `Sniffing`.
     let negotiated = std::sync::Arc::new(Negotiated::default());
@@ -2064,6 +2094,7 @@ async fn serve_stream<S>(
             let security = security.clone();
             let activity = activity.clone();
             let conn_guard = guard.clone();
+            let peer = peer.clone();
             async move {
                 // Busy, not idle: a handler slower than the keep-alive period
                 // must not have its own connection closed underneath it.
@@ -2294,7 +2325,7 @@ async fn serve_stream<S>(
                         negotiation_armed = false;
                     } else {
                         tracing::debug!(
-                            %peer,
+                            peer = %addr,
                             deadline_ms = cfg.header_read_timeout_ms,
                             "no protocol chosen within the header deadline; closing"
                         );
@@ -2478,7 +2509,7 @@ async fn handle(
     req: HyperRequest<Incoming>,
     max_body: usize,
     timeout_ms: u64,
-    peer: std::net::SocketAddr,
+    peer: Peer,
     conn_guard: ConnGuard,
 ) -> Result<HyperResponse<EngineBody>, Infallible> {
     // `app` is moved, not cloned: the security set was taken from it once when
@@ -2531,7 +2562,7 @@ async fn respond(
     req: HyperRequest<Incoming>,
     max_body: usize,
     timeout_ms: u64,
-    peer: std::net::SocketAddr,
+    peer: Peer,
     conn_guard: ConnGuard,
 ) -> Result<(HyperResponse<EngineBody>, bool), Infallible> {
     // Refuse a body the client has already declared too large, before the
@@ -2758,7 +2789,9 @@ async fn respond(
     let build_call = move || {
         let mut call =
             crate::call::Call::new(parts.method, parts.uri, parts.headers, bytes::Bytes::new());
-        call.set_peer(peer);
+        call.set_peer(peer.addr);
+        #[cfg(feature = "tls")]
+        call.set_peer_certificates(peer.chain);
         match body_stream {
             Some(stream) => call.with_body_stream(stream),
             None => call,

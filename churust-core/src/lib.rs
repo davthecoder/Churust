@@ -58,6 +58,8 @@ pub mod response;
 pub use response::{IntoResponse, Response};
 
 pub mod call;
+#[cfg(feature = "tls")]
+pub use call::PeerCertificates;
 pub use call::{BodyStream, Call, Params, PeerAddr};
 
 pub mod handler;

@@ -18,6 +18,9 @@ are released together, so every entry below applies to the whole set.
 - `AppBuilder::tls_config` (feature `tls`): serve TCP with your own
   `rustls::ServerConfig`, for certificate rotation, SNI and mutual TLS. `rustls`
   is re-exported. HTTP/3 does not use it.
+- `Call::peer_certificates` (feature `tls`): the mTLS client chain the handshake
+  verified, DER, leaf first; `PeerCertificates` supplies one in tests. Only as
+  trustworthy as the configured verifier, and not provided over HTTP/3.
 
 ### Security
 
