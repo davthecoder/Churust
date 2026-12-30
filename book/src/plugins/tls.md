@@ -34,11 +34,27 @@ chain and private key.
 For rotation, several certificates by SNI, mutual TLS or any other rustls
 setting, pass a `rustls::ServerConfig` to `tls_config`. Use the `rustls` that
 Churust re-exports, so the versions match. Every TCP entry point uses it.
-**HTTP/3 does not**: it takes its own certificate and key paths.
+**HTTP/3 does not**: give it the same settings through
+`http3::server_config_from_rustls`. Its entry points that take certificate paths
+refuse such an app: see [HTTP/3](http3.md#tls).
 
 - An empty `alpn_protocols` becomes `h2`, `http/1.1`. A non-empty list is kept.
 - Serving fails if the list names another protocol, if early data is enabled, or
   if `.tls(..)` or `[tls]` is also set.
+- Session resumption is off: see below.
+
+### Session resumption
+
+A resumed TLS session skips the client verifier and reports the original client
+chain, so a revoked or expired client could reconnect until the ticket or cache
+entry expires. The engine cannot see whether your config verifies clients, so
+every `tls_config` server does full handshakes: on its own copy of the config it
+drops session storage, TLS 1.3 tickets and the ticketer. `.tls(..)` and `[tls]`
+servers, which never verify clients, are unaffected.
+
+`allow_tls_resumption()` keeps your config's resumption settings. It saves
+handshake work; with a client verifier, you accept that revocation and expiry
+take effect only once the ticket or cache entry has expired.
 
 ### Who connected
 
@@ -54,8 +70,8 @@ Know what it proves:
   identities nobody has proved. With `allow_unauthenticated()`, anonymous
   clients are served too, so refuse `None` wherever identity matters.
 - It reflects the handshake. Revoking or rotating a certificate does not affect
-  open connections. A resumed session reports the chain from its original
-  handshake and does not run the verifier again.
+  open connections. With `allow_tls_resumption()`, a resumed session reports
+  the chain from its original handshake and does not run the verifier again.
 
 ```rust
 use async_trait::async_trait;
@@ -169,7 +185,8 @@ pub fn app(
 | `tls_handshake_timeout_ms` | Bounds queueing **and** the handshake itself |
 
 Both also bound QUIC handshakes when the `http3` feature is on: a QUIC handshake
-is a TLS 1.3 handshake, asymmetric in the same way.
+is a TLS 1.3 handshake, asymmetric in the same way. Stalled ones are aborted for
+waiting ones there too.
 
 HTTP/2 over TLS is negotiated via ALPN. Plaintext h2c uses prior knowledge.
 

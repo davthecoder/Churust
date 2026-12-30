@@ -48,6 +48,10 @@
     html_logo_url = "https://raw.githubusercontent.com/davthecoder/Churust/main/img/churust_logo.png"
 )]
 
+// The HTTP/3 test client, shared with the tests in `tests/`, names this crate.
+#[cfg(all(test, feature = "http3"))]
+extern crate self as churust_core;
+
 pub mod body;
 pub use body::Body;
 

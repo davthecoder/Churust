@@ -31,7 +31,7 @@ pub(crate) struct Budget {
 }
 
 /// One slot, returned on drop.
-struct Slot {
+pub(crate) struct Slot {
     budget: Arc<Budget>,
     id: u64,
     _permit: OwnedSemaphorePermit,
@@ -57,7 +57,7 @@ impl Budget {
 
     /// Wait for a slot, aborting at most one stale handshake per
     /// [`EVICT_AFTER`] to get it. The receiver resolves if this handshake is aborted in turn.
-    async fn admit(self: &Arc<Self>) -> Option<(Slot, oneshot::Receiver<()>)> {
+    pub(crate) async fn admit(self: &Arc<Self>) -> Option<(Slot, oneshot::Receiver<()>)> {
         // Kept across the loop: a new `acquire` would rejoin at the back.
         let acquire = self.slots.clone().acquire_owned();
         tokio::pin!(acquire);

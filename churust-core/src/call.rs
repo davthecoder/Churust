@@ -502,8 +502,10 @@ impl Call {
     /// [`tls_config`](crate::AppBuilder::tls_config): one that accepts any
     /// certificate reports unproven identities, and one that allows anonymous
     /// clients makes `None` an ordinary case to refuse. It is what the
-    /// handshake established (the original one, for a resumed session), so
-    /// revocation or rotation does not change it on an open connection.
+    /// handshake established, so revocation or rotation does not change it on
+    /// an open connection. With
+    /// [`allow_tls_resumption`](crate::AppBuilder::allow_tls_resumption), a
+    /// resumed session reports the chain of its original handshake.
     ///
     /// Nothing is parsed: compare the DER, or parse it yourself.
     #[cfg(feature = "tls")]

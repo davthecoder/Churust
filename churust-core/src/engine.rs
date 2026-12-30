@@ -334,7 +334,7 @@ where
 /// the impl ourselves. So this reproduces the same two-part contract over the
 /// connection type we actually serve: `UpgradeableConnection` exposes
 /// `graceful_shutdown`, which is the only piece that was ever missing.
-struct Drain {
+pub(crate) struct Drain {
     /// Fires once. Every connection task watches it and stops accepting new
     /// requests on its connection when it flips.
     signal: tokio::sync::watch::Sender<bool>,
@@ -349,8 +349,8 @@ struct Drain {
 }
 
 /// A connection's share of the drain: watch one end, hold the other.
-struct DrainToken {
-    signal: tokio::sync::watch::Receiver<bool>,
+pub(crate) struct DrainToken {
+    pub(crate) signal: tokio::sync::watch::Receiver<bool>,
     /// Dropping it says this connection is done; cloned for each handler.
     guard: tokio::sync::mpsc::Sender<()>,
     running: Arc<AtomicUsize>,
@@ -358,13 +358,13 @@ struct DrainToken {
 
 /// A running handler's share of the drain. It outlives its connection when the
 /// client leaves first.
-struct Tracker {
+pub(crate) struct Tracker {
     running: Arc<AtomicUsize>,
     _guard: tokio::sync::mpsc::Sender<()>,
 }
 
 impl DrainToken {
-    fn tracker(&self) -> Tracker {
+    pub(crate) fn tracker(&self) -> Tracker {
         self.running.fetch_add(1, Ordering::Relaxed);
         Tracker {
             running: self.running.clone(),
@@ -380,7 +380,7 @@ impl Drop for Tracker {
 }
 
 impl Drain {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (signal, _) = tokio::sync::watch::channel(false);
         let (guard, finished) = tokio::sync::mpsc::channel(1);
         Self {
@@ -391,7 +391,7 @@ impl Drain {
         }
     }
 
-    fn token(&self) -> DrainToken {
+    pub(crate) fn token(&self) -> DrainToken {
         DrainToken {
             signal: self.signal.subscribe(),
             // `guard` is Some for as long as the accept loop runs; `wait`
@@ -408,7 +408,7 @@ impl Drain {
     /// Bounding this is the point: one slow request must not delay exit
     /// forever, because under an orchestrator that means being killed rather
     /// than shutting down cleanly.
-    async fn wait(mut self, timeout_ms: u64) {
+    pub(crate) async fn wait(mut self, timeout_ms: u64) {
         let _ = self.signal.send(true);
         // Drop our own guard, or the count never reaches zero.
         self.guard.take();
@@ -434,7 +434,7 @@ impl Drain {
 /// rolling restart is not held up by peers that have nothing to say. Not
 /// configurable: the tunable that matters is the grace period, and this is
 /// deliberately far below any sane value of it.
-const GOAWAY_LINGER: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const GOAWAY_LINGER: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The `Content-Type` of the refusals this module composes itself.
 ///
@@ -2431,14 +2431,14 @@ fn tracing_drain_timeout(ms: u64, running: usize) {
 }
 
 /// A request body as the engine and the handler's reads share it.
-struct Upload<S> {
+pub(crate) struct Upload<S> {
     /// Set once the handler has answered in time, which lifts the deadline: a
     /// streaming response may go on reading.
-    answered: AtomicBool,
+    pub(crate) answered: AtomicBool,
     /// Emptied by the engine when it sends `408`. Unread bytes would otherwise
     /// hold the connection, or its HTTP/2 flow-control window, for as long as
     /// the abandoned handler runs.
-    chunks: std::sync::Mutex<Option<S>>,
+    pub(crate) chunks: std::sync::Mutex<Option<S>>,
 }
 
 /// `upload`'s chunks, failing with `408` from `deadline` on unless answered by
@@ -2446,7 +2446,10 @@ struct Upload<S> {
 ///
 /// A handler outlives its client's patience, so without this a body that never
 /// finishes would hold it for ever.
-fn until<S>(upload: Arc<Upload<S>>, deadline: tokio::time::Instant) -> crate::call::BodyStream
+pub(crate) fn until<S>(
+    upload: Arc<Upload<S>>,
+    deadline: tokio::time::Instant,
+) -> crate::call::BodyStream
 where
     S: futures_util::Stream<Item = crate::Result<Bytes>> + Send + Unpin + 'static,
 {

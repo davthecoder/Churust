@@ -91,8 +91,8 @@ idempotency keys or a durable record:
 - A handler still running after `shutdown_timeout_ms` is cut when the runtime
   ends. The default equals that of `request_timeout_ms`; set it above your
   longest handler.
-- HTTP/3 has no graceful shutdown, so a deploy can cut a handler there. Do not
-  serve payment routes over HTTP/3 yet.
+- HTTP/3 served by a task beside `start` is cut when `main` returns. Use
+  `start_with_http3`, which drains both.
 
 `host` (`127.0.0.1`), `port` (`8080`) and `path_policy` (`strict`) complete the
 section. Keep `max_connections` below the process file descriptor limit.

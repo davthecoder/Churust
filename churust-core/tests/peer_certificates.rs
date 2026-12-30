@@ -4,12 +4,17 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use churust_core::rustls::{self, crypto::CryptoProvider, pki_types, server};
+use churust_core::rustls::{
+    client::danger::HandshakeSignatureValid,
+    server::danger::{ClientCertVerified, ClientCertVerifier},
+};
 use churust_core::{
     engine, App, Call, Churust, Middleware, Next, PeerCertificates, Response, TestClient,
 };
 use http::{HeaderMap, Method, StatusCode};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -126,6 +131,7 @@ fn app(admin: Cert) -> churust_core::AppBuilder {
 fn tls_app(pki: &Pki, anonymous: bool, admin: Cert) -> App {
     app(admin)
         .tls_config(Arc::new(pki.server_config(anonymous)))
+        .allow_tls_resumption()
         .build()
 }
 
@@ -324,4 +330,147 @@ async fn a_test_can_supply_the_chain_without_a_socket() {
     assert_eq!(res.status, StatusCode::OK);
     let res = TestClient::new(app).get("/admin/x").send().await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+/// The real verifier, until it is told the certificate has been revoked.
+#[derive(Debug)]
+struct Revocable {
+    inner: Arc<dyn ClientCertVerifier>,
+    revoked: AtomicBool,
+    runs: AtomicUsize,
+}
+
+impl ClientCertVerifier for Revocable {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &pki_types::CertificateDer<'_>,
+        intermediates: &[pki_types::CertificateDer<'_>],
+        now: pki_types::UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.runs.fetch_add(1, SeqCst);
+        if self.revoked.load(SeqCst) {
+            return Err(rustls::CertificateError::Revoked.into());
+        }
+        self.inner
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+static VERSIONS: [&rustls::SupportedProtocolVersion; 2] =
+    [&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// A server with a revocable verifier and a client that will offer resumption.
+/// `ticketer` is a caller who also turned on stateless tickets.
+fn revocable(
+    pki: &Pki,
+    version: &'static rustls::SupportedProtocolVersion,
+    ticketer: bool,
+) -> (Arc<Revocable>, rustls::ServerConfig, rustls::ClientConfig) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pki.ca.clone()).unwrap();
+    let verifier = Arc::new(Revocable {
+        inner: server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .unwrap(),
+        revoked: AtomicBool::new(false),
+        runs: AtomicUsize::new(0),
+    });
+    let mut config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[version])
+        .unwrap()
+        .with_client_cert_verifier(verifier.clone())
+        .with_single_cert(vec![pki.server.clone()], key(&pki.server_key))
+        .unwrap();
+    if ticketer {
+        config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().unwrap();
+    }
+    let client = pki.client_config(Some(&pki.client("alice")));
+    (verifier, config, client)
+}
+
+/// One request on a new connection: how it was handshaken, or `None` if the
+/// server refused the client.
+async fn visit(addr: SocketAddr, config: rustls::ClientConfig) -> Option<rustls::HandshakeKind> {
+    let name = pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = TlsConnector::from(Arc::new(config))
+        .connect(name, tcp(addr).await)
+        .await
+        .ok()?;
+    // In TLS 1.3 the refusal arrives after the client has finished, and so does
+    // the ticket, so a response has to be read either way.
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .ok()?;
+    let n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut [0; 4096]))
+        .await
+        .expect("no response")
+        .ok()?;
+    (n > 0).then(|| tls.get_ref().1.handshake_kind().unwrap())
+}
+
+#[tokio::test]
+async fn a_second_connection_runs_the_verifier_again() {
+    let pki = Pki::new();
+    for version in VERSIONS {
+        for ticketer in [false, true] {
+            let case = format!("{:?}, ticketer {ticketer}", version.version);
+            let (verifier, config, client) = revocable(&pki, version, ticketer);
+            let admin = pki.client("admin").0[0].clone();
+            let addr = start(app(admin).tls_config(Arc::new(config)).build()).await;
+            let full = Some(rustls::HandshakeKind::Full);
+            assert_eq!(visit(addr, client.clone()).await, full, "{case}");
+            assert_eq!(visit(addr, client.clone()).await, full, "{case}");
+            assert_eq!(verifier.runs.load(SeqCst), 2, "{case}");
+            verifier.revoked.store(true, SeqCst);
+            assert_eq!(visit(addr, client).await, None, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_opt_in_keeps_the_callers_resumption() {
+    let pki = Pki::new();
+    for version in VERSIONS {
+        for ticketer in [false, true] {
+            let case = format!("{:?}, ticketer {ticketer}", version.version);
+            let (verifier, config, client) = revocable(&pki, version, ticketer);
+            let admin = pki.client("admin").0[0].clone();
+            let app = app(admin)
+                .tls_config(Arc::new(config))
+                .allow_tls_resumption();
+            let addr = start(app.build()).await;
+            let full = Some(rustls::HandshakeKind::Full);
+            let resumed = Some(rustls::HandshakeKind::Resumed);
+            assert_eq!(visit(addr, client.clone()).await, full, "{case}");
+            verifier.revoked.store(true, SeqCst);
+            assert_eq!(visit(addr, client).await, resumed, "{case}");
+            assert_eq!(verifier.runs.load(SeqCst), 1, "{case}");
+        }
+    }
 }

@@ -220,6 +220,8 @@ impl Default for ServerConfig {
 pub struct AppBuilder {
     #[cfg(feature = "tls")]
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    #[cfg(feature = "tls")]
+    tls_resumption: bool,
     router: Router,
     middleware: Vec<(Phase, Arc<dyn Middleware>)>,
     config: ServerConfig,
@@ -247,6 +249,8 @@ impl AppBuilder {
             on_error: None,
             #[cfg(feature = "tls")]
             tls_config: None,
+            #[cfg(feature = "tls")]
+            tls_resumption: false,
             extra_binds: Vec::new(),
         }
     }
@@ -570,6 +574,10 @@ impl AppBuilder {
     /// `h2`, `http/1.1` or `http/1.0`, or if `max_early_data_size` is not `0`
     /// (early data can be replayed).
     ///
+    /// Session resumption is **off**, whatever the config says: a resumed
+    /// session skips the client verifier. The engine turns it off on its own
+    /// copy; [`allow_tls_resumption`](Self::allow_tls_resumption) keeps yours.
+    ///
     /// ```
     /// use churust_core::{rustls, Churust};
     /// use std::sync::Arc;
@@ -581,6 +589,21 @@ impl AppBuilder {
     #[cfg(feature = "tls")]
     pub fn tls_config(mut self, config: Arc<rustls::ServerConfig>) -> Self {
         self.tls_config = Some(config);
+        self
+    }
+
+    /// Keep the resumption settings of the [`tls_config`](Self::tls_config)
+    /// config (session storage, tickets, ticketer) instead of turning
+    /// resumption off. No effect on [`tls`](Self::tls). Early data is refused
+    /// either way.
+    ///
+    /// **Risk with a client verifier:** a resumed session reports the original
+    /// client chain without running the verifier, so a client whose
+    /// certificate has since been revoked or has expired can reconnect until
+    /// the ticket or cache entry expires.
+    #[cfg(feature = "tls")]
+    pub fn allow_tls_resumption(mut self) -> Self {
+        self.tls_resumption = true;
         self
     }
 
@@ -894,6 +917,8 @@ impl AppBuilder {
             inner: Arc::new(AppInner {
                 #[cfg(feature = "tls")]
                 tls_config: self.tls_config,
+                #[cfg(feature = "tls")]
+                tls_resumption: self.tls_resumption,
                 router: self.router,
                 middleware,
                 requests: crate::engine::semaphore(self.config.max_in_flight_requests),
@@ -910,6 +935,8 @@ impl AppBuilder {
 pub(crate) struct AppInner {
     #[cfg(feature = "tls")]
     tls_config: Option<Arc<rustls::ServerConfig>>,
+    #[cfg(feature = "tls")]
+    tls_resumption: bool,
     router: Router,
     /// Built once, shared by every request. See [`Next`] for why this is a
     /// slice behind an `Arc` rather than something the pipeline rebuilds.
@@ -975,6 +1002,11 @@ impl App {
     #[cfg(feature = "tls")]
     pub(crate) fn tls_config(&self) -> Option<&Arc<rustls::ServerConfig>> {
         self.inner.tls_config.as_ref()
+    }
+
+    #[cfg(feature = "tls")]
+    pub(crate) fn tls_resumption(&self) -> bool {
+        self.inner.tls_resumption
     }
 
     /// The server-wide budget of running handlers; `None` when unlimited.
@@ -1334,7 +1366,7 @@ impl App {
 
 /// Resolves on Ctrl-C (SIGINT), or on Unix also on SIGTERM, which is what
 /// `docker stop`, Kubernetes and systemd send.
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

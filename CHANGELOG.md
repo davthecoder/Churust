@@ -17,12 +17,66 @@ are released together, so every entry below applies to the whole set.
 
 - `AppBuilder::tls_config` (feature `tls`): serve TCP with your own
   `rustls::ServerConfig`, for certificate rotation, SNI and mutual TLS. `rustls`
-  is re-exported. HTTP/3 does not use it.
+  is re-exported. HTTP/3 does not use it, and refuses such an app when given
+  certificate paths. Session resumption is off for such a
+  config, so a client verifier runs on every connection;
+  `AppBuilder::allow_tls_resumption` keeps the config's own settings, at the
+  cost of revoked or expired clients reconnecting until the ticket or cache
+  entry expires.
 - `Call::peer_certificates` (feature `tls`): the mTLS client chain the handshake
   verified, DER, leaf first; `PeerCertificates` supplies one in tests. Only as
   trustworthy as the configured verifier, and not provided over HTTP/3.
+- HTTP/3 graceful shutdown (feature `http3`): `App::start_with_http3`,
+  `start_with_http3_and_shutdown`, `http3::serve_with_shutdown` and
+  `Http3Server::serve_with_shutdown`. The `_with_shutdown` forms install no
+  signal handler; the others install SIGINT and SIGTERM handlers for the whole
+  process, which stay after they return.
+- `http3::server_config_from_rustls`: a QUIC config from your own
+  `rustls::ServerConfig`, with session resumption off unless
+  `allow_tls_resumption`. This is how to verify client certificates over HTTP/3.
+  A `quinn::ServerConfig` assembled by hand still resumes sessions, which skips
+  the verifier.
+- `App::start_with_http3_config` and `start_with_http3_config_and_shutdown`: TCP
+  and HTTP/3 with that config, stopping together.
 
 ### Security
+
+- HTTP/3: a panic in a response body resets the stream instead of finishing a
+  truncated response cleanly.
+- HTTP/3: a connection with no active request is closed after `keep_alive_ms`,
+  unfinished headers after `header_read_timeout_ms`, and a response the peer
+  stops taking is reset after `write_timeout_ms`.
+- HTTP/3: stalled handshakes are aborted when others are waiting.
+- HTTP/3: GOAWAY named the last request being served as not processed, inviting
+  a client to repeat it (RFC 9114 §5.2), on shutdown and on idle close. It now
+  carries the first id not accepted, and a request not dispatched is reset
+  `H3_REQUEST_REJECTED`.
+- HTTP/3: memory was bounded per connection but not per server, so clients that
+  never authenticated could pin tens of GiB. About 1 GiB per server now holds
+  everything they can: room is refused before a request is dispatched
+  (`H3_REQUEST_REJECTED`), never taken back from one that was, and connections
+  that dispatched nothing are closed oldest first. Connection windows are 32 KiB,
+  1 MiB for up to 64 connections moving larger bodies, and a header block longer
+  than twice `h2_max_header_list_size`, or a control frame that long, is refused
+  from its declared length. The size of a response already produced is not
+  bounded by it; see the HTTP/3 chapter.
+- HTTP/3: with `write_timeout_ms = 0`, a peer granting too few streams held a
+  closing connection open for good.
+- **Breaking:** HTTP/3 answers `400` to `Content-Length` values that differ or
+  are not all digits.
+- HTTP/3: data after trailers was dropped and the request served; reading such a
+  body is now an error.
+- HTTP/3 entry points given a `quinn::ServerConfig` log a warning for an app
+  with a `tls_config`, which they do not use.
+- **Breaking:** HTTP/3 request bodies stream to the pipeline instead of being
+  collected first, so routing, authentication and `max_in_flight_requests` answer
+  before the body arrives. As on TCP, a handler that does not read the body now
+  runs even if the body is cut short; one that reads it gets an error.
+- **Breaking:** `http3::serve` returns an error for an app with a `tls_config`,
+  whose certificates and client verification it would ignore. Use
+  `http3::server_config_from_rustls` and `http3::serve_with_config`.
+- **Breaking:** `http3::serve`, `serve_with_config` and `Http3Server::serve` now
+  stop on Ctrl-C and SIGTERM and drain, as `App::start` does, and return.
 
 - **Breaking:** `Part::filename` and `Field::filename` return a safe basename:
   no path, no control characters, `None` if nothing usable remains. The value as

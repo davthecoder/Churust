@@ -7,6 +7,7 @@
 
 use bytes::{Buf, Bytes};
 use churust_core::{Body, Call, Churust, Response, TestClient};
+use futures_util::StreamExt;
 use http::StatusCode;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -19,12 +20,15 @@ use tokio::sync::Semaphore;
 struct Cert {
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
+    /// The same pair as PEM: certificate, then key.
+    pem: (String, String),
 }
 
 fn self_signed() -> Cert {
     let generated = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
         .expect("a self-signed certificate for localhost");
     Cert {
+        pem: (generated.cert.pem(), generated.signing_key.serialize_pem()),
         chain: vec![generated.cert.der().clone()],
         key: rustls::pki_types::PrivateKeyDer::Pkcs8(generated.signing_key.serialize_der().into()),
     }
@@ -37,6 +41,15 @@ fn self_signed() -> Cert {
 /// h3 directly: a harness that reimplemented the serving loop would prove that
 /// quinn works, not that this crate does.
 async fn serve(app: churust_core::App, cert: &Cert) -> SocketAddr {
+    let server =
+        churust_core::http3::Http3Server::bind("127.0.0.1:0".parse().unwrap(), quic_config(cert))
+            .expect("a UDP socket");
+    let addr = server.local_addr().expect("a local address");
+    tokio::spawn(server.serve(app));
+    addr
+}
+
+fn quic_config(cert: &Cert) -> quinn::ServerConfig {
     let mut tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -48,13 +61,7 @@ async fn serve(app: churust_core::App, cert: &Cert) -> SocketAddr {
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("quic config");
-    let config = quinn::ServerConfig::with_crypto(Arc::new(quic));
-
-    let server = churust_core::http3::Http3Server::bind("127.0.0.1:0".parse().unwrap(), config)
-        .expect("a UDP socket");
-    let addr = server.local_addr().expect("a local address");
-    tokio::spawn(server.serve(app));
-    addr
+    quinn::ServerConfig::with_crypto(Arc::new(quic))
 }
 
 /// Complete a QUIC handshake and hand the connection back still open.
@@ -1148,6 +1155,7 @@ async fn an_unvalidated_address_is_sent_a_retry() {
         let cert = Cert {
             chain: cert.chain.clone(),
             key: cert.key.clone_key(),
+            pem: cert.pem.clone(),
         };
         async move { connect_only(sink_addr, &cert).await }
     });
@@ -1381,4 +1389,556 @@ async fn an_h3_request_queued_on_a_closed_connection_never_starts() {
     reaches(&slow.finished, 1).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(slow.started.load(SeqCst), 1, "started for a client gone");
+}
+
+/// As [`serve`], with a shutdown trigger and the serving task.
+async fn serve_stoppable(
+    app: churust_core::App,
+    cert: &Cert,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let server =
+        churust_core::http3::Http3Server::bind("127.0.0.1:0".parse().unwrap(), quic_config(cert))
+            .expect("a UDP socket");
+    let addr = server.local_addr().expect("a local address");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(server.serve_with_shutdown(app, async {
+        let _ = stopped.await;
+    }));
+    (addr, stop, task)
+}
+
+async fn within<T>(secs: u64, what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(secs), future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+/// Read a response to its end: the status, and the body or `None` if aborted.
+async fn read_response(
+    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+) -> (Option<StatusCode>, Option<Vec<u8>>) {
+    let Ok(head) = stream.recv_response().await else {
+        return (None, None);
+    };
+    let mut out = Vec::new();
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(mut chunk)) => out.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining())),
+            Ok(None) => return (Some(head.status()), Some(out)),
+            Err(_) => return (Some(head.status()), None),
+        }
+    }
+}
+
+fn post(path: &str) -> http::Request<()> {
+    http::Request::post(format!("https://localhost{path}"))
+        .body(())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_panic_in_a_response_stream_resets_it() {
+    let app = Churust::server()
+        .routing(|r| {
+            r.get("/boom", |_c: Call| async {
+                let chunks = futures_util::stream::iter(0..2).then(|i| async move {
+                    // Let the first part reach the wire.
+                    tokio::time::sleep(Duration::from_millis(100 * i)).await;
+                    assert_eq!(i, 0, "the cursor exploded");
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"part0 "))
+                });
+                Response::stream("text/plain", Body::from_stream(chunks))
+            });
+        })
+        .build();
+    let cert = self_signed();
+    let addr = serve(app, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let req = http::Request::get("https://localhost/boom")
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let (_, body) = within(10, "the response", read_response(&mut stream)).await;
+    assert_eq!(body, None, "a panicked body was reported as complete");
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_handler_finish_and_refuses_new_work() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let s = slow.clone();
+    let app = Churust::server()
+        .routing(move |r| {
+            r.get("/slow", move |_c: Call| {
+                let slow = s.clone();
+                async move {
+                    slow.started.fetch_add(1, SeqCst);
+                    let _release = slow.release.acquire().await;
+                    slow.finished.fetch_add(1, SeqCst);
+                    "done"
+                }
+            });
+        })
+        .build();
+    let (addr, stop, server) = serve_stoppable(app, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut first = send.send_request(get_slow()).await.unwrap();
+    first.finish().await.unwrap();
+    reaches(&slow.started, 1).await;
+
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!server.is_finished(), "did not wait for the handler");
+    // GOAWAY has arrived, so the client cannot start anything.
+    let refused = within(5, "a request after GOAWAY", async {
+        match send.send_request(get_slow()).await {
+            Err(_) => true,
+            Ok(mut stream) => {
+                let _ = stream.finish().await;
+                stream.recv_response().await.is_err()
+            }
+        }
+    })
+    .await;
+    assert!(refused, "a request was accepted while draining");
+    assert_eq!(slow.started.load(SeqCst), 1);
+
+    slow.release.add_permits(1);
+    let (status, body) = within(10, "the response", read_response(&mut first)).await;
+    assert_eq!(status, Some(StatusCode::OK));
+    assert_eq!(body.as_deref(), Some(&b"done"[..]));
+    within(5, "the server to return", server).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_does_not_drop_a_response_still_being_sent() {
+    let cert = self_signed();
+    let app = Churust::server()
+        .routing(|r| {
+            r.get("/big", |_c: Call| async {
+                Response::bytes("application/octet-stream", vec![7u8; 4 << 20])
+            });
+        })
+        .build();
+    let (addr, stop, server) = serve_stoppable(app, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let req = http::Request::get("https://localhost/big")
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let head = within(5, "the head", stream.recv_response()).await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+
+    stop.send(()).unwrap();
+    // Longer than any linger: the rest is still unacknowledged.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut got = 0;
+    within(20, "the body", async {
+        while let Some(mut chunk) = stream.recv_data().await.expect("the body was cut") {
+            got += chunk.remaining();
+            chunk.advance(chunk.remaining());
+        }
+    })
+    .await;
+    assert_eq!(got, 4 << 20);
+    within(5, "the server to return", server).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_is_bounded_and_refuses_new_connections() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let s = slow.clone();
+    let app = Churust::server()
+        .shutdown_timeout_ms(500)
+        .routing(move |r| {
+            r.get("/slow", move |_c: Call| {
+                let slow = s.clone();
+                async move {
+                    slow.started.fetch_add(1, SeqCst);
+                    let _never = slow.release.acquire().await;
+                    "done"
+                }
+            });
+        })
+        .build();
+    let (addr, stop, server) = serve_stoppable(app, &cert).await;
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut first = send.send_request(get_slow()).await.unwrap();
+    first.finish().await.unwrap();
+    reaches(&slow.started, 1).await;
+
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Panics when refused, and times out when ignored.
+    let late = Cert {
+        chain: cert.chain.clone(),
+        key: cert.key.clone_key(),
+        pem: cert.pem.clone(),
+    };
+    let late = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_millis(200), connect_only(addr, &late)).await
+    });
+    assert!(
+        !matches!(late.await, Ok(Ok(_))),
+        "a new connection was accepted"
+    );
+    within(5, "the server to give up", server).await.unwrap();
+}
+
+/// A QUIC connection with one stream that sends half a HEADERS frame.
+async fn half_headers(
+    addr: SocketAddr,
+    cert: &Cert,
+) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
+    let connection = connect_only(addr, cert).await;
+    let (mut send, recv) = connection.open_bi().await.unwrap();
+    // A HEADERS frame announcing 64 bytes, and none of them.
+    send.write_all(&[1, 0x40, 0x40]).await.unwrap();
+    (connection, send, recv)
+}
+
+#[tokio::test]
+async fn half_sent_headers_are_given_up_on() {
+    let app = Churust::server()
+        .header_read_timeout_ms(200)
+        .routing(|r| {
+            r.get("/", |_c: Call| async { "hi" });
+        })
+        .build();
+    let cert = self_signed();
+    let addr = serve(app, &cert).await;
+    let (_connection, send, _recv) = half_headers(addr, &cert).await;
+    let stopped = within(5, "the stream to be abandoned", send.stopped()).await;
+    assert!(matches!(stopped, Ok(Some(_))), "{stopped:?}");
+}
+
+#[tokio::test]
+async fn an_idle_h3_connection_is_closed() {
+    let app = Churust::server()
+        .keep_alive_ms(300)
+        .routing(|r| {
+            r.get("/", |_c: Call| async { "hi" });
+        })
+        .build();
+    let cert = self_signed();
+    // `serve` in this file leaves the transport's idle timeout at quinn's, so
+    // only the server's own rule can close these.
+    let addr = serve(app, &cert).await;
+
+    let silent = connect_only(addr, &cert).await;
+    within(5, "a silent connection to close", silent.closed()).await;
+
+    let (stalled, _send, _recv) = half_headers(addr, &cert).await;
+    within(5, "a half-headers connection to close", stalled.closed()).await;
+
+    let (served, mut send) = client(addr, &cert).await;
+    let req = http::Request::get("https://localhost/").body(()).unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let (status, _) = within(5, "the response", read_response(&mut stream)).await;
+    assert_eq!(status, Some(StatusCode::OK));
+    within(5, "an answered connection to close", served.closed()).await;
+}
+
+#[tokio::test]
+async fn a_busy_h3_connection_outlives_keep_alive() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let addr = slow
+        .serve(Churust::server().keep_alive_ms(200), &cert)
+        .await;
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut stream = send.send_request(get_slow()).await.unwrap();
+    stream.finish().await.unwrap();
+    reaches(&slow.started, 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    slow.release.add_permits(1);
+    let (status, _) = within(5, "the response", read_response(&mut stream)).await;
+    assert_eq!(status, Some(StatusCode::OK));
+}
+
+struct Deny;
+
+#[async_trait::async_trait]
+impl churust_core::Middleware for Deny {
+    async fn handle(&self, _call: Call, _next: churust_core::Next) -> Response {
+        Response::text("no").with_status(StatusCode::UNAUTHORIZED)
+    }
+}
+
+#[tokio::test]
+async fn auth_and_routing_answer_before_the_body_arrives() {
+    let mut builder = Churust::server();
+    builder.add_middleware(Arc::new(Deny));
+    let cert = self_signed();
+    let addr = serve(builder.build(), &cert).await;
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut stream = send.send_request(post("/upload")).await.unwrap();
+    // The upload is never finished.
+    stream.send_data(Bytes::from_static(b"x")).await.unwrap();
+    let head = within(5, "the refusal", stream.recv_response()).await;
+    assert_eq!(head.unwrap().status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_full_server_answers_503_before_reading_a_body() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let addr = slow
+        .serve(Churust::server().max_in_flight_requests(1), &cert)
+        .await;
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut first = send.send_request(get_slow()).await.unwrap();
+    first.finish().await.unwrap();
+    reaches(&slow.started, 1).await;
+
+    let mut upload = send.send_request(post("/slow")).await.unwrap();
+    upload.send_data(Bytes::from_static(b"x")).await.unwrap();
+    let head = within(5, "the 503", upload.recv_response()).await;
+    assert_eq!(head.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    slow.release.add_permits(1);
+}
+
+#[tokio::test]
+async fn an_unread_body_is_held_back_by_flow_control() {
+    let cert = self_signed();
+    let slow = Slow::new();
+    let s = slow.clone();
+    let app = Churust::server()
+        .max_body_bytes(64 << 20)
+        .routing(move |r| {
+            r.post("/slow", move |_c: Call| {
+                let slow = s.clone();
+                async move {
+                    slow.started.fetch_add(1, SeqCst);
+                    let _release = slow.release.acquire().await;
+                    "done"
+                }
+            });
+        })
+        .build();
+    // Through `serve`, which is what applies the app's transport bounds.
+    let addr = serve_from_pem(app, &cert).await;
+    let (_connection, mut send) = client(addr, &cert).await;
+    let mut stream = send.send_request(post("/slow")).await.unwrap();
+    let chunk = Bytes::from(vec![0u8; 8 << 20]);
+    let sent = tokio::time::timeout(Duration::from_secs(1), stream.send_data(chunk)).await;
+    assert!(sent.is_err(), "8 MiB was accepted for a body nobody reads");
+    slow.release.add_permits(1);
+}
+
+#[tokio::test]
+async fn a_route_body_limit_is_respected_over_h3() {
+    let app = Churust::server()
+        .routing(|r| {
+            r.post("/small", |body: String| async move { body })
+                .max_body_bytes(4);
+            r.post("/echo", |body: String| async move { body });
+        })
+        .build();
+    let cert = self_signed();
+    let addr = serve(app, &cert).await;
+    let long = Some(Bytes::from_static(b"far too long"));
+    let (status, _) = request(addr, &cert, http::Method::POST, "/small", long).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Without a `Content-Length`, only reading it can find it too long.
+    let app = Churust::server()
+        .max_body_bytes(4)
+        .routing(|r| {
+            r.post("/echo", |body: String| async move { body });
+        })
+        .build();
+    let addr = serve(app, &cert).await;
+    let long = Some(Bytes::from_static(b"far too long"));
+    let (status, _) = request(addr, &cert, http::Method::POST, "/echo", long).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn a_peer_that_stops_reading_loses_its_response() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    struct Note(Arc<AtomicUsize>);
+    impl Drop for Note {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+    }
+    let seen = dropped.clone();
+    let app = Churust::server()
+        .write_timeout_ms(300)
+        .routing(move |r| {
+            r.get("/endless", move |_c: Call| {
+                let note = Note(seen.clone());
+                async move {
+                    let chunks = futures_util::stream::repeat_with(move || {
+                        let _held = &note;
+                        Ok::<_, std::io::Error>(Bytes::from(vec![0u8; 64 << 10]))
+                    });
+                    Response::stream("application/octet-stream", Body::from_stream(chunks))
+                }
+            });
+        })
+        .build();
+    let cert = self_signed();
+    let addr = serve(app, &cert).await;
+
+    let (_connection, mut send) = client(addr, &cert).await;
+    let req = http::Request::get("https://localhost/endless")
+        .body(())
+        .unwrap();
+    let mut stream = send.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    // Nothing is read, so the stream window fills and the server stalls.
+    reaches(&dropped, 1).await;
+    let (_, body) = within(10, "the reset", read_response(&mut stream)).await;
+    assert!(body.is_none(), "a cut response looked complete");
+}
+
+#[tokio::test]
+async fn a_stalled_handshake_is_evicted_for_a_waiting_one() {
+    let app = Churust::server()
+        .max_tls_handshakes(1)
+        .tls_handshake_timeout_ms(30_000)
+        .routing(|r| {
+            r.get("/", |_c: Call| async { "hi" });
+        })
+        .build();
+    let cert = self_signed();
+    let addr = serve(app, &cert).await;
+
+    // A client that answers the Retry and then hears nothing more: the relay
+    // drops everything the server says after it.
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let relaying = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut client = None;
+        let mut retried = false;
+        loop {
+            let (n, from) = relay.recv_from(&mut buf).await.unwrap();
+            if from != addr {
+                client = Some(from);
+                relay.send_to(&buf[..n], addr).await.unwrap();
+            } else if !retried && buf[0] & 0xF0 == 0xF0 {
+                retried = true;
+                relay.send_to(&buf[..n], client.unwrap()).await.unwrap();
+            }
+        }
+    });
+    let held = Cert {
+        chain: cert.chain.clone(),
+        key: cert.key.clone_key(),
+        pem: cert.pem.clone(),
+    };
+    let stalled = tokio::spawn(async move { connect_only(relay_addr, &held).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    within(
+        5,
+        "a handshake behind a stalled one",
+        connect_only(addr, &cert),
+    )
+    .await;
+    stalled.abort();
+    relaying.abort();
+}
+
+#[tokio::test]
+async fn the_canonical_path_and_a_handler_panic_hold_over_h3() {
+    let sessions = churust_core::Sessions::cookie(vec![7u8; 32]);
+    let app = Churust::server()
+        .install(sessions)
+        .routing(|r| {
+            r.get(
+                "/files/{name}",
+                |c: Call| async move { c.path().to_string() },
+            );
+            r.get("/boom", |s: churust_core::Session| async move {
+                s.set("user", "eve");
+                if s.get("user").is_some() {
+                    panic!("handler exploded");
+                }
+                "no"
+            });
+        })
+        .build();
+    let cert = self_signed();
+    let addr = serve(app, &cert).await;
+
+    let (status, path) = request(addr, &cert, http::Method::GET, "/files/%40in", None).await;
+    assert_eq!((status, path.as_str()), (StatusCode::OK, "/files/@in"));
+
+    let (head, _) = request_head(addr, &cert, http::Method::GET, "/boom", None).await;
+    assert_eq!(head.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(head.headers().contains_key("x-content-type-options"));
+    assert!(head.headers().contains_key("strict-transport-security"));
+    assert!(
+        !head.headers().contains_key("set-cookie"),
+        "session persisted"
+    );
+}
+
+/// `cert` as PEM files, for the entry points that take paths.
+fn write_pem(cert: &Cert) -> (String, String) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let base = std::env::temp_dir().join(format!(
+        "churust-h3-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, SeqCst)
+    ));
+    let cert_path = format!("{}.cert", base.display());
+    let key_path = format!("{}.key", base.display());
+    std::fs::write(&cert_path, &cert.pem.0).unwrap();
+    std::fs::write(&key_path, &cert.pem.1).unwrap();
+    (cert_path, key_path)
+}
+
+fn remove_pem(cert_path: &str, key_path: &str) {
+    let _ = std::fs::remove_file(cert_path);
+    let _ = std::fs::remove_file(key_path);
+}
+
+/// Serve `app` through [`churust_core::http3::serve`], so that the app's
+/// transport settings apply, with `cert` written out as PEM.
+async fn serve_from_pem(app: churust_core::App, cert: &Cert) -> SocketAddr {
+    let (cert_path, key_path) = write_pem(cert);
+    let config = churust_core::http3::server_config_from_pem(&cert_path, &key_path).unwrap();
+    remove_pem(&cert_path, &key_path);
+    let server =
+        churust_core::http3::Http3Server::bind("127.0.0.1:0".parse().unwrap(), config).unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(server.serve(app));
+    addr
+}
+
+#[tokio::test]
+async fn an_app_with_its_own_tls_config_is_not_served_from_certificate_paths() {
+    let cert = self_signed();
+    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(cert.chain.clone(), cert.key.clone_key())
+    .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let app = Churust::server().tls_config(Arc::new(tls)).build();
+    let (cert_path, key_path) = write_pem(&cert);
+    let served =
+        churust_core::http3::serve(app, "127.0.0.1:0".parse().unwrap(), &cert_path, &key_path);
+    let error = within(5, "a refusal", served).await.unwrap_err();
+    remove_pem(&cert_path, &key_path);
+    assert!(error.to_string().contains("tls_config"), "{error}");
 }

@@ -22,15 +22,30 @@
 //!     })
 //!     .build();
 //!
-//! churust_core::http3::serve(
-//!     app,
-//!     "0.0.0.0:8443".parse().unwrap(),
-//!     "cert.pem",
-//!     "key.pem",
-//! )
-//! .await
+//! // TCP on the configured address and HTTP/3 beside it, stopping together.
+//! app.start_with_http3("0.0.0.0:8443".parse().unwrap(), "cert.pem", "key.pem")
+//!     .await
 //! # }
 //! ```
+//!
+//! # Stopping
+//!
+//! Every entry point here drains as the TCP engine does: on Ctrl-C or SIGTERM
+//! (or your own future, for the `_with_shutdown` forms) it refuses new
+//! connections, sends GOAWAY, waits up to `shutdown_timeout_ms` for running
+//! handlers and for responses to be acknowledged, then returns.
+//!
+//! The entry points that stop on a signal install SIGINT and SIGTERM handlers
+//! for the whole process, which stay after they return. The `_with_shutdown`
+//! forms install none.
+//!
+//! An application that serves both transports should use
+//! [`App::start_with_http3`](crate::App::start_with_http3), or
+//! [`App::start_with_http3_config`](crate::App::start_with_http3_config) with
+//! [`server_config_from_rustls`] to verify client certificates.
+//! [`App::start`](crate::App::start) does not serve HTTP/3, and a
+//! [`serve`] spawned beside it is cut off if `main` returns when the TCP
+//! server does.
 //!
 //! # How clients find it
 //!
@@ -44,7 +59,8 @@
 //!
 //! Request routing, headers, request bodies and response bodies, including
 //! streamed ones, through the same pipeline every other transport uses: a
-//! handler cannot tell which transport it is answering.
+//! handler cannot tell which transport it is answering. Request bodies stream,
+//! and a failing or panicking response body resets its stream.
 //!
 //! WebSockets are not carried over h3. The upgrade mechanism there is Extended
 //! CONNECT from RFC 9220, which is a different handshake from the HTTP/1.1 one
@@ -53,14 +69,25 @@
 
 #![cfg(feature = "http3")]
 
-use crate::app::App;
+mod budget;
+mod conn;
+
+use crate::app::{shutdown_signal, App};
 use crate::body::Body;
+use crate::engine::{Drain, DrainToken, Tracker, GOAWAY_LINGER};
 use crate::pem::{load_certs, load_key};
+use budget::Budget;
 use bytes::{Buf, Bytes};
-use http::{HeaderMap, Method, Request, Uri};
+use futures_util::FutureExt;
+use http::{HeaderMap, Method, Request, StatusCode, Uri};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// How long a QUIC connection may sit idle before quinn closes it, when no
 /// value is supplied.
@@ -78,6 +105,42 @@ const DEFAULT_IDLE_MS: u64 = 75_000;
 /// [`max_streams_for`]: HTTP/2's "no limit" has no safe QUIC translation, because
 /// quinn allocates eagerly against whatever is advertised.
 const DEFAULT_MAX_STREAMS: u32 = 200;
+
+/// Request streams of one connection whose headers may be unfinished at once.
+/// The rest wait, unread, in QUIC.
+const MAX_UNRESOLVED: usize = 32;
+
+/// How much of one request body a peer may send before the handler reads it.
+const STREAM_WINDOW: u32 = 256 << 10;
+
+/// What one connection may make this process hold in each direction, across all
+/// its streams: unread request data, and unacknowledged response data.
+const SMALL_WINDOW: u32 = 32 << 10;
+
+/// The same for a connection with a larger body to move, while the budget has
+/// room: what HTTP/2 allows.
+const LARGE_WINDOW: u32 = 1 << 20;
+
+/// What an idle connection costs, measured at about 68 KiB.
+const CONNECTION_STATE: usize = 80 << 10;
+
+/// The same for each request stream accepted, measured at about 15 KiB.
+const STREAM_STATE: usize = 16 << 10;
+
+/// Data quinn may hold for connections not yet accepted, all together.
+const INCOMING_BUFFER: u64 = 16 << 20;
+
+/// What quinn may hold of unidirectional streams; HTTP/3 needs three.
+const MAX_UNI_STREAMS: u32 = 8;
+
+/// How long an evicted connection has to take its GOAWAY.
+const EVICT_LINGER: Duration = Duration::from_millis(200);
+
+/// A response body is handed to QUIC in pieces of this size, so that
+/// `write_timeout_ms` measures progress rather than the whole body.
+const WRITE_PIECE: usize = 16 << 10;
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Build a QUIC server configuration from a PEM certificate chain and key.
 ///
@@ -132,12 +195,9 @@ fn idle_timeout(idle_ms: u64) -> io::Result<quinn::IdleTimeout> {
 
 /// The per-connection stream cap for a configured `h2_max_concurrent_streams`.
 ///
-/// A cap matters more here than the name suggests. Every in-flight request
-/// buffers its body up to `max_body_bytes`, so what a single connection can make
-/// this process hold is that cap multiplied by the streams it may open at once —
+/// A cap matters here: every stream is a request the process may be working on,
 /// and quinn's own default of 100 applied however `h2_max_concurrent_streams`
-/// was set, which is the same knob-ignored-on-one-transport shape as the idle
-/// timeout above.
+/// was set.
 ///
 /// # Why `0` is not passed through
 ///
@@ -174,7 +234,7 @@ fn max_streams_for(h2_max_concurrent_streams: u32) -> quinn::VarInt {
 /// Only quinn transport parameters, because that is all this reaches — it is
 /// handed to [`server_config_from_pem_with_limits`] and nothing else. App-level
 /// deadlines are applied where the work they bound happens, in
-/// [`serve_connection`]: `h2_max_header_list_size` becomes h3's
+/// `serve_connection`: `h2_max_header_list_size` becomes h3's
 /// `max_field_section_size` there, and consequently applies on the
 /// [`serve_with_config`] path too, where these bounds do not.
 struct TransportLimits {
@@ -220,6 +280,63 @@ fn server_config_from_pem_with_limits(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
+    quic_config(tls, limits)
+}
+
+/// Build a QUIC server configuration from your own rustls settings: **the way
+/// to require client certificates over HTTP/3**.
+///
+/// ALPN is replaced with `h3`, so one [`rustls::ServerConfig`] can serve TCP
+/// through [`tls_config`](crate::AppBuilder::tls_config) and HTTP/3 through
+/// this; see [`App::start_with_http3_config`](crate::App::start_with_http3_config).
+/// Session resumption is **off**, whatever `tls` says, because a resumed session
+/// skips the client verifier; [`allow_tls_resumption`](crate::AppBuilder::allow_tls_resumption)
+/// keeps your settings. The transport bounds come from `app`, as [`serve`]'s do.
+///
+/// [`Call::peer_certificates`](crate::Call::peer_certificates) is `None` over
+/// HTTP/3: the verifier's verdict is all there is.
+///
+/// ```no_run
+/// use churust_core::{http3, rustls, Churust};
+/// use std::sync::Arc;
+///
+/// # async fn run(tls: rustls::ServerConfig) -> std::io::Result<()> {
+/// // `tls` carries your certificate and client verifier.
+/// let tls = Arc::new(tls);
+/// let app = Churust::server().tls_config(tls.clone()).build();
+/// let quic = http3::server_config_from_rustls(&app, tls)?;
+/// // TCP and HTTP/3, the same client verification, one shutdown.
+/// app.start_with_http3_config("0.0.0.0:8443".parse().unwrap(), quic)
+///     .await
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// If `tls` enables early data (which can be replayed) or does not allow TLS 1.3.
+pub fn server_config_from_rustls(
+    app: &App,
+    tls: Arc<rustls::ServerConfig>,
+) -> io::Result<quinn::ServerConfig> {
+    if tls.max_early_data_size != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the TLS config enables early data, which can be replayed",
+        ));
+    }
+    let mut tls = rustls::ServerConfig::clone(&tls);
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    if !app.tls_resumption() {
+        crate::tls::disable_resumption(&mut tls);
+    }
+    quic_config(tls, TransportLimits::from(app.config()))
+}
+
+/// A QUIC config for `tls`, held to `limits`.
+fn quic_config(
+    tls: rustls::ServerConfig,
+    limits: TransportLimits,
+) -> io::Result<quinn::ServerConfig> {
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
@@ -236,42 +353,78 @@ fn server_config_from_pem_with_limits(
     // unidirectional ones carry control and QPACK data rather than requests, so
     // a request-concurrency setting is not the right bound for them.
     transport.max_concurrent_bidi_streams(limits.max_streams);
+    // What a peer can make this process buffer, until `widen`.
+    transport.stream_receive_window(STREAM_WINDOW.into());
+    transport.receive_window(SMALL_WINDOW.into());
+    transport.send_window(SMALL_WINDOW.into());
+    transport.max_concurrent_uni_streams(MAX_UNI_STREAMS.into());
+    config.incoming_buffer_size_total(INCOMING_BUFFER);
+    // No datagrams are read.
+    transport.datagram_receive_buffer_size(None);
+    // Keeps a connection with a slow handler from idling out; the server
+    // closes unused ones itself.
+    transport.keep_alive_interval(Some(Duration::from_millis(limits.idle_ms / 2)));
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
 
-/// Serve `app` over HTTP/3 on `addr` until the process ends.
+/// Serve `app` over HTTP/3 on `addr` until Ctrl-C or, on Unix, SIGTERM, then
+/// drain: the counterpart of [`App::start`](crate::App::start).
 ///
 /// A handler that has started runs to completion, whatever the client does.
+/// Shutdown waits for it up to `shutdown_timeout_ms`.
 ///
-/// The transport bounds come from the app: `keep_alive_ms` becomes the QUIC idle
-/// timeout and `h2_max_concurrent_streams` the per-connection request limit, so
-/// lowering either bounds this transport too and not only TCP.
+/// # Signals
 ///
-/// `h2_max_header_list_size` is honoured as well, applied per stream rather than
-/// as a QUIC transport parameter, so unlike the two above it holds on
-/// [`serve_with_config`] too.
+/// This and every other entry point that stops on a signal installs process-wide
+/// SIGINT and SIGTERM handlers, which **stay after it returns**: the signals no
+/// longer terminate the process by themselves. The `_with_shutdown` forms
+/// install none.
 ///
-/// `header_read_timeout_ms` is *not* applied on this transport. See the note in
-/// `serve_connection` for why — abandoning a pending request in h3 0.4 leaks its
-/// stream id — and for what bounds the exposure instead.
+/// The app's settings apply: `keep_alive_ms` closes a connection with no active
+/// request, `header_read_timeout_ms` abandons a request whose headers do not
+/// finish, `write_timeout_ms` resets a response the peer stops taking, and
+/// `h2_max_concurrent_streams` limits requests per connection.
 ///
 /// # Errors
 ///
-/// If the certificate or key cannot be loaded, if no private key is found, if
-/// rustls rejects the pair, if `keep_alive_ms` is too large for a QUIC idle
-/// timeout, or if the UDP socket cannot be bound.
+/// If the app has a [`tls_config`](crate::AppBuilder::tls_config) (the paths
+/// here would ignore its certificates and client verification; use
+/// [`server_config_from_rustls`] and [`serve_with_config`]), if the certificate or
+/// key cannot be loaded or is rejected, if `keep_alive_ms` is too large for a
+/// QUIC idle timeout, or if the UDP socket cannot be bound.
 pub async fn serve(app: App, addr: SocketAddr, cert_path: &str, key_path: &str) -> io::Result<()> {
-    let limits = TransportLimits::from(app.config());
-    let config = server_config_from_pem_with_limits(cert_path, key_path, limits)?;
-    serve_with_config(app, addr, config).await
+    serve_with_shutdown(app, addr, cert_path, key_path, shutdown_signal()).await
 }
 
-/// Serve `app` over HTTP/3 with an already-built QUIC configuration.
+/// [`serve`], stopping when `shutdown` resolves instead of on a signal.
 ///
-/// The configuration is used as given: `keep_alive_ms` is not applied here,
-/// because a caller who built the transport themselves has already said what
-/// they want. [`serve`] is the path that reads the app's knob.
+/// # Errors
+///
+/// As [`serve`].
+pub async fn serve_with_shutdown<F>(
+    app: App,
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let server = bind_from_pem(&app, addr, cert_path, key_path)?;
+    server.serve_with_shutdown(app, shutdown).await;
+    Ok(())
+}
+
+/// Serve `app` over HTTP/3 with an already-built QUIC configuration, until
+/// Ctrl-C or SIGTERM.
+///
+/// The transport is used as given. The app's deadlines still apply, but a
+/// [`tls_config`](crate::AppBuilder::tls_config) does not: who may connect is
+/// decided by `config` alone, and a warning says so. Build `config` with
+/// [`server_config_from_rustls`] to verify clients: one built by hand keeps
+/// rustls' session resumption, which skips the verifier.
 ///
 /// # Errors
 ///
@@ -285,6 +438,126 @@ pub async fn serve_with_config(
     Ok(())
 }
 
+fn bind_from_pem(
+    app: &App,
+    addr: SocketAddr,
+    cert_path: &str,
+    key_path: &str,
+) -> io::Result<Http3Server> {
+    if app.tls_config().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this app has a tls_config, which HTTP/3 certificate paths would ignore, \
+             client verification included: use http3::server_config_from_rustls \
+             with http3::serve_with_config",
+        ));
+    }
+    let limits = TransportLimits::from(app.config());
+    let config = server_config_from_pem_with_limits(cert_path, key_path, limits)?;
+    Http3Server::bind(addr, config)
+}
+
+impl App {
+    /// [`start`](App::start), plus HTTP/3 on `addr`: both transports stop on the
+    /// same Ctrl-C or SIGTERM and this returns once both have drained.
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](App::start) and [`http3::serve`](crate::http3::serve).
+    pub async fn start_with_http3(
+        self,
+        addr: SocketAddr,
+        cert_path: &str,
+        key_path: &str,
+    ) -> io::Result<()> {
+        self.start_with_http3_and_shutdown(addr, cert_path, key_path, shutdown_signal())
+            .await
+    }
+
+    /// [`start_with_http3`](App::start_with_http3), stopping when `shutdown`
+    /// resolves instead of on a signal.
+    ///
+    /// # Errors
+    ///
+    /// As [`start_with_http3`](App::start_with_http3).
+    pub async fn start_with_http3_and_shutdown<F>(
+        self,
+        addr: SocketAddr,
+        cert_path: &str,
+        key_path: &str,
+        shutdown: F,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let h3 = bind_from_pem(&self, addr, cert_path, key_path)?;
+        both(self, h3, shutdown).await
+    }
+
+    /// [`start_with_http3`](App::start_with_http3) with a QUIC configuration of
+    /// your own, from
+    /// [`server_config_from_rustls`]
+    /// for client certificates. TCP keeps the app's TLS settings.
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](App::start), or if the UDP socket cannot be bound.
+    pub async fn start_with_http3_config(
+        self,
+        addr: SocketAddr,
+        config: quinn::ServerConfig,
+    ) -> io::Result<()> {
+        self.start_with_http3_config_and_shutdown(addr, config, shutdown_signal())
+            .await
+    }
+
+    /// [`start_with_http3_config`](App::start_with_http3_config), stopping when
+    /// `shutdown` resolves instead of on a signal.
+    ///
+    /// # Errors
+    ///
+    /// As [`start_with_http3_config`](App::start_with_http3_config).
+    pub async fn start_with_http3_config_and_shutdown<F>(
+        self,
+        addr: SocketAddr,
+        config: quinn::ServerConfig,
+        shutdown: F,
+    ) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let h3 = Http3Server::bind(addr, config)?;
+        both(self, h3, shutdown).await
+    }
+}
+
+/// TCP and HTTP/3 until `shutdown`.
+async fn both<F>(app: App, h3: Http3Server, shutdown: F) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (stop, stopped) = watch::channel(false);
+    let wait = |mut stopped: watch::Receiver<bool>| async move {
+        let _ = stopped.wait_for(|fired| *fired).await;
+    };
+    let tcp = app.clone().start_with_shutdown(wait(stopped.clone()));
+    let h3 = async {
+        h3.serve_with_shutdown(app, wait(stopped)).await;
+        Ok(())
+    };
+    let signal = async {
+        shutdown.await;
+        let _ = stop.send(true);
+    };
+    // An error from TCP (it could not bind) ends all three.
+    let both = async { tokio::try_join!(tcp, h3).map(drop) };
+    tokio::pin!(both);
+    tokio::select! {
+        done = &mut both => done,
+        _ = signal => both.await,
+    }
+}
+
 /// A bound QUIC listener, not yet serving.
 ///
 /// Binding and serving are separate steps so the port can be read back before
@@ -293,6 +566,7 @@ pub async fn serve_with_config(
 /// the address without racing the server.
 pub struct Http3Server {
     endpoint: quinn::Endpoint,
+    budget: Arc<Budget>,
 }
 
 impl std::fmt::Debug for Http3Server {
@@ -312,6 +586,7 @@ impl Http3Server {
     pub fn bind(addr: SocketAddr, config: quinn::ServerConfig) -> io::Result<Self> {
         Ok(Self {
             endpoint: quinn::Endpoint::server(config, addr)?,
+            budget: Budget::new(budget::CONNECTIONS, budget::RESPONSES),
         })
     }
 
@@ -324,36 +599,65 @@ impl Http3Server {
         self.endpoint.local_addr()
     }
 
-    /// Accept connections and serve them through `app` until the endpoint
-    /// closes.
+    /// Accept connections and serve them through `app` until Ctrl-C or, on
+    /// Unix, SIGTERM, then drain.
     pub async fn serve(self, app: App) {
-        accept_loop(app, self.endpoint).await;
+        self.serve_with_shutdown(app, shutdown_signal()).await;
+    }
+
+    /// Serve until `shutdown` resolves, then drain: refuse new connections,
+    /// send GOAWAY, and wait up to `shutdown_timeout_ms` for running handlers
+    /// and unacknowledged responses.
+    ///
+    /// The [`tls_config`](crate::AppBuilder::tls_config) of `app` is not used:
+    /// who may connect was decided by the configuration given to
+    /// [`bind`](Self::bind), and a warning says so.
+    ///
+    /// No signal handler is installed.
+    pub async fn serve_with_shutdown<F>(self, app: App, shutdown: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if app.tls_config().is_some() {
+            tracing::warn!(
+                "http3 does not use the app's tls_config: who may connect is decided by the \
+                 quinn::ServerConfig alone (see http3::server_config_from_rustls)"
+            );
+        }
+        let grace = app.config().shutdown_timeout_ms;
+        let drain = Drain::new();
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {}
+            _ = accept_loop(app, &self.endpoint, &self.budget, &drain) => {}
+        }
+        // New connections are refused from here on.
+        self.endpoint.set_server_config(None);
+        drain.wait(grace).await;
+        self.endpoint
+            .close(h3_code(h3::error::Code::H3_NO_ERROR), b"shutting down");
+        // Lets the close reach the peers before the process exits.
+        let _ = tokio::time::timeout(GOAWAY_LINGER, self.endpoint.wait_idle()).await;
     }
 }
 
+fn h3_code(code: h3::error::Code) -> quinn::VarInt {
+    quinn::VarInt::from_u64(code.value()).unwrap_or(quinn::VarInt::MAX)
+}
+
 /// Accept QUIC connections until the endpoint closes.
-async fn accept_loop(app: App, endpoint: quinn::Endpoint) {
+async fn accept_loop(app: App, endpoint: &quinn::Endpoint, budget: &Arc<Budget>, drain: &Drain) {
     // The same connection budget the TCP engine applies. Without it, enabling
     // http3 opted a deployment out of `max_connections` entirely — and
     // `advertise_http3` actively steers clients here.
-    let slots = (app.config().max_connections > 0)
-        .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(app.config().max_connections)));
-
-    // `max_tls_handshakes` and `tls_handshake_timeout_ms`, applied to QUIC for
-    // the reason they exist on TCP: a QUIC handshake *is* a TLS 1.3 handshake,
-    // asymmetric in exactly the same way — cheap to ask for, expensive to
-    // answer — so `max_connections` alone is too loose a bound on it. Enabling
-    // http3 previously opted a deployment out of both knobs, which is the same
-    // hole `slots` above was added to close.
-    //
-    // The existing knobs rather than QUIC-specific ones, on the precedent
-    // `serve_connection` sets just below for `h2_max_header_list_size`: the
-    // setting asks the same question of the same kind of work, so one value
-    // should not need saying twice.
+    let slots = crate::engine::semaphore(app.config().max_connections);
+    // A QUIC handshake is a TLS 1.3 handshake, so the TCP budget and deadline
+    // apply, eviction of stalled ones included.
     let handshakes = (app.config().max_tls_handshakes > 0)
-        .then(|| std::sync::Arc::new(tokio::sync::Semaphore::new(app.config().max_tls_handshakes)));
+        .then(|| crate::handshake::Budget::new(app.config().max_tls_handshakes));
     let handshake_timeout = (app.config().tls_handshake_timeout_ms > 0)
-        .then(|| std::time::Duration::from_millis(app.config().tls_handshake_timeout_ms));
+        .then(|| Duration::from_millis(app.config().tls_handshake_timeout_ms));
 
     while let Some(incoming) = endpoint.accept().await {
         // A source address is free to forge. Until the peer has echoed a token
@@ -372,187 +676,450 @@ async fn accept_loop(app: App, endpoint: quinn::Endpoint) {
             None => None,
         };
         let handshakes = handshakes.clone();
+        let memory = budget.clone();
+        let mut token = drain.token();
         // One task per connection, like the TCP engine: a slow peer must not
         // hold up the accept loop.
         tokio::spawn(async move {
             let _permit = permit;
 
             // Queueing for the handshake budget and performing the handshake
-            // are one timed step, as on TCP. Timing only the handshake would
-            // turn the budget into a rate limiter: permits would expire at
-            // `max_tls_handshakes` per deadline while everything else waited on
-            // `acquire_owned` with no deadline at all, and each of those waiters
-            // is already holding a connection permit taken above. What the knob
-            // promises is that no peer holds a connection permit for longer
-            // than this without having proved it can speak TLS, so the wait for
-            // the budget has to be inside the deadline that guards it.
-            //
-            // The handshake permit is scoped to this block and released when it
-            // ends — before `serve_connection` runs. The handshake budget is
-            // for handshakes; the connection budget takes over from there.
+            // are one timed step, as on TCP: no peer holds a connection permit
+            // for longer than this without having proved it can speak TLS.
             let queue_and_shake = async {
-                let _handshake_permit = match &handshakes {
-                    Some(sem) => sem.clone().acquire_owned().await.ok(),
-                    None => None,
+                let Some(budget) = handshakes else {
+                    return incoming.await.ok();
                 };
-                incoming.await
-            };
-
-            let accepted = match handshake_timeout {
-                Some(limit) => match tokio::time::timeout(limit, queue_and_shake).await {
-                    Ok(res) => res,
-                    // Dropping the future cancels the acquire as well as the
-                    // handshake, so a peer that timed out while queued returns
-                    // nothing and holds nothing. Until the handshake completes
-                    // there is no HTTP layer, so no request-level deadline can
-                    // reach this.
-                    Err(_) => {
-                        tracing::debug!("http3 handshake timed out");
-                        return;
-                    }
-                },
-                None => queue_and_shake.await,
-            };
-
-            match accepted {
-                Ok(connection) => {
-                    if let Err(e) = serve_connection(app, connection).await {
-                        tracing::debug!(error = %e, "http3 connection ended");
-                    }
+                // Released when this block ends, before any request is served.
+                let (_slot, evicted) = budget.admit().await?;
+                tokio::select! {
+                    done = incoming => done
+                        .map_err(|e| tracing::debug!(error = %e, "http3 handshake failed"))
+                        .ok(),
+                    _ = evicted => None,
                 }
-                // A failed handshake on an internet-facing port is constant
-                // background noise, so debug rather than warn, matching how the
-                // TCP engine treats a failed TLS handshake.
-                Err(e) => tracing::debug!(error = %e, "http3 handshake failed"),
+            };
+            let timed = async {
+                match handshake_timeout {
+                    Some(limit) => tokio::time::timeout(limit, queue_and_shake)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => queue_and_shake.await,
+                }
+            };
+            // Nothing has been asked yet, so shutdown simply drops it.
+            let connection = tokio::select! {
+                done = timed => done,
+                _ = fired(&mut token.signal) => return,
+            };
+            let Some(connection) = connection else {
+                return;
+            };
+            if let Err(e) = serve_connection(app, connection, &memory, token).await {
+                tracing::debug!(error = %e, "http3 connection ended");
             }
         });
     }
 }
 
+/// Resolves once shutdown has been signalled. Returns nothing, so that no
+/// borrow of the channel is held across the caller's next await.
+async fn fired(signal: &mut watch::Receiver<bool>) {
+    let _ = signal.wait_for(|fired| *fired).await;
+}
+
+/// Resolves once the connection has sent, or is about to send, its GOAWAY.
+async fn shutting(load: &mut watch::Receiver<Load>) {
+    let _ = load.wait_for(|l| l.closed).await;
+}
+
+/// The request streams a connection is working on.
+#[derive(Clone, Copy)]
+struct Load {
+    /// Accepted, headers not yet read.
+    pending: usize,
+    /// Headers read, response not yet written.
+    active: usize,
+    /// When `active` last reached zero.
+    idle_since: Instant,
+    /// Closing, for shutdown or for being idle: nothing more is dispatched.
+    closed: bool,
+}
+
+/// One request stream's place in [`Load`].
+struct Busy {
+    load: watch::Sender<Load>,
+    active: bool,
+}
+
+impl Busy {
+    fn new(load: &watch::Sender<Load>) -> Self {
+        load.send_modify(|l| l.pending += 1);
+        Self {
+            load: load.clone(),
+            active: false,
+        }
+    }
+
+    /// Count the request as active. `false` if the connection began closing
+    /// first, so it must not be dispatched.
+    fn headers_read(&mut self) -> bool {
+        self.load.send_if_modified(|l| {
+            if !l.closed {
+                self.active = true;
+                l.pending -= 1;
+                l.active += 1;
+            }
+            self.active
+        })
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let active = self.active;
+        self.load.send_modify(|l| {
+            if !active {
+                l.pending -= 1;
+                return;
+            }
+            l.active -= 1;
+            if l.active == 0 {
+                l.idle_since = Instant::now();
+            }
+        });
+    }
+}
+
+/// Wait until the peer has acknowledged everything written so far. Closing a
+/// QUIC connection discards what is still unacknowledged.
+///
+/// A send window of one byte admits a write only when nothing is buffered, so
+/// the byte written here (a reserved stream type, which a peer ignores) goes
+/// through once all the rest has been acknowledged. Gives up on a peer that
+/// takes less than [`WRITE_PIECE`] in `patience_ms`.
+async fn flush(connection: &quinn::Connection, patience_ms: u64) {
+    connection.set_send_window(1);
+    let barrier = async {
+        if let Ok(mut stream) = connection.open_uni().await {
+            let _ = stream.write_all(&[0x21]).await;
+        }
+    };
+    tokio::pin!(barrier);
+    let mut sent = connection.stats().udp_tx.bytes;
+    loop {
+        tokio::select! {
+            _ = &mut barrier => return,
+            _ = tokio::time::sleep(Duration::from_millis(patience_ms)) => {
+                let now = connection.stats().udp_tx.bytes;
+                if now - sent < WRITE_PIECE as u64 {
+                    return;
+                }
+                sent = now;
+            }
+        }
+    }
+}
+
 /// Run one QUIC connection's request streams through the pipeline.
+///
+/// Ends when the peer leaves, or after a GOAWAY: sent on shutdown, and when the
+/// connection has had no active request for `keep_alive_ms`.
 async fn serve_connection(
     app: App,
     connection: quinn::Connection,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    budget: &Arc<Budget>,
+    mut token: DrainToken,
+) -> Result<(), BoxError> {
+    // Also over a configuration built by hand, where only the credit already
+    // advertised is the builder's.
+    connection.set_receive_window(SMALL_WINDOW.into());
+    connection.set_send_window(SMALL_WINDOW.into());
+    let account = budget.join(
+        connection.remote_address().ip(),
+        CONNECTION_STATE + 2 * SMALL_WINDOW as usize,
+    );
+    let wide = Arc::new(OnceLock::new());
     // The peer address, which the TCP engine seeds and this path did not — so
     // `Call::peer_addr` was `None` and anything keying on it (rate limiting,
     // audit logs, IP allowlists) treated the entire h3 fleet as one client.
     let peer = connection.remote_address();
+    // Kept beside h3, which takes the connection over, to see it close.
+    let quic = connection.clone();
+    // QUIC has no "answer and close", so `0` keeps the default, as for the
+    // transport's own idle timeout.
+    let keep_alive = Duration::from_millis(idle_ms_for(app.config().keep_alive_ms));
+    let header_timeout = app.config().header_read_timeout_ms;
+    let write_timeout = app.config().write_timeout_ms;
+    // Waits on the peer at the end of the connection are bounded even with
+    // `write_timeout_ms = 0`.
+    let patience = match write_timeout {
+        0 => idle_ms_for(app.config().keep_alive_ms),
+        ms => ms,
+    };
 
     // h3's default `max_field_section_size` is `VarInt::MAX`, i.e. no bound on
     // a header block at all, where the TCP engine caps HTTP/1 headers by count
     // and HTTP/2 by encoded size. Reuse the HTTP/2 knob: it asks the same
     // question of the same kind of header block.
-    // Kept beside h3, which takes the connection over, to see it close.
-    let quic = connection.clone();
-
-    let mut h3 = h3::server::builder()
-        .max_field_section_size(app.config().h2_max_header_list_size as u64)
-        .build(h3_quinn::Connection::new(connection))
-        .await?;
-
-    // `header_read_timeout_ms` is deliberately NOT applied to the wait for a
-    // HEADERS frame here, and this is the note saying why, because the omission
-    // looks exactly like the transport-parity bugs fixed elsewhere in this file.
-    //
-    // It was applied, by wrapping `resolve_request` in a timeout and returning
-    // when it elapsed. That leaks. h3 0.0.8 inserts the stream id into
-    // `h3::server::Connection::ongoing_streams` in `poll_accept_bi`, as soon as
-    // the bidi stream is accepted and before any frame is read, and removes it
-    // only when `RequestEnd::drop` reports the id back. `RequestResolver` holds a
-    // bare `UnboundedSender<StreamId>` rather than a `RequestEnd` — the
-    // `RequestEnd` is built inside `accept_with_frame`, i.e. *after* the header
-    // block has decoded — so a resolver abandoned before that point can never
-    // report anything. The id then stays in the set for the life of the
-    // connection: `ongoing_streams.is_empty()` is never true again, the
-    // connection can never complete its graceful close, and the task keeps its
-    // `max_connections` permit. A peer repeating the stall grows that set without
-    // bound. That is the permit leak the deadline was meant to prevent, made
-    // permanent instead of temporary.
-    //
-    // There is no way to abandon a pending resolver cleanly in this version, so
-    // the wait is left unbounded and the exposure is bounded structurally
-    // instead: `h2_max_concurrent_streams` caps the streams one connection may
-    // have open at once, and `max_connections` caps the connections. Closing the
-    // whole QUIC connection on the deadline would also avoid the leak, but takes
-    // every sibling request down with it, which the accept loop's own error
-    // handling deliberately does not do.
-    //
-    // If h3 gains a way to end a pending request — a `RequestEnd` on the
-    // resolver, or a documented reset that reports the id — this becomes a small
-    // change and should be made.
+    let mut builder = h3::server::builder();
+    builder.max_field_section_size(app.config().h2_max_header_list_size as u64);
+    // Twice the decoded limit: an encoded block is rarely the longer of the two,
+    // and one a little over still gets its `431`.
+    let max_head = 2 * u64::from(app.config().h2_max_header_list_size);
+    // A peer that grants no streams for the settings must not hold the
+    // connection either. A shutdown gives it a moment to finish, so that there
+    // is a GOAWAY to send.
+    let too_late = async {
+        fired(&mut token.signal).await;
+        tokio::time::sleep(GOAWAY_LINGER).await;
+    };
+    let mut h3 = tokio::select! {
+        built = tokio::time::timeout(
+            keep_alive,
+            builder.build(conn::Connection::<Bytes>::new(connection, max_head, account.clone())),
+        ) => built??,
+        _ = too_late => return Ok(()),
+        // Nothing has been asked yet.
+        _ = account.evicted() => return Ok(()),
+    };
 
     // Handlers this connection may have running. The QUIC stream limit is not
     // enough: a `408` releases the stream while its handler goes on.
     let handlers = crate::engine::semaphore(app.config().h2_max_concurrent_streams as usize);
+    let (load, mut watched) = watch::channel(Load {
+        pending: 0,
+        active: 0,
+        idle_since: Instant::now(),
+        closed: false,
+    });
+    let mut closing = false;
+    let mut draining = token.signal.clone();
 
     loop {
-        match h3.accept().await {
-            Ok(Some(resolver)) => {
+        let now = *watched.borrow_and_update();
+        if closing && now.pending == 0 && now.active == 0 {
+            break;
+        }
+        let idle = async {
+            match now.idle_since.checked_add(keep_alive) {
+                Some(at) if now.active == 0 => tokio::time::sleep_until(at).await,
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            accepted = h3.accept(), if closing || now.pending < MAX_UNRESOLVED => {
+                // The peer sent GOAWAY and its requests are done.
+                let Some(resolver) = accepted? else { break };
                 let app = app.clone();
                 let handlers = handlers.clone();
                 let quic = quic.clone();
+                // No room: dropping the resolver rejects the request.
+                let Some(state) = account.charge(STREAM_STATE) else { continue };
+                let mut busy = Busy::new(&load);
+                let memory = Memory {
+                    account: account.clone(),
+                    wide: wide.clone(),
+                };
+                let mut closed = load.subscribe();
+                // Taken here so that the drain counts a handler from the start.
+                let tracker = token.tracker();
                 // One task per request: h3 multiplexes streams on one
-                // connection, so serving them in sequence would make a slow
-                // handler block every other request on that connection.
-                //
-                // Resolving belongs inside the task for the same reason, and
-                // for a second one. `accept` returns as soon as a bidi stream
-                // exists, before any frame has been read, so awaiting
-                // `resolve_request` out here waited for one peer's HEADERS
-                // frame before the next stream could even be accepted — a
-                // stream whose headers never arrive head-of-line blocked every
-                // request behind it. And its error is a *stream* error:
-                // propagating it with `?` returned from this function, dropped
-                // the `h3::server::Connection`, and closed the whole QUIC
-                // connection, killing every other request multiplexed on it.
+                // connection, so a stream whose headers never arrive, or a slow
+                // handler, must not block the others.
                 tokio::spawn(async move {
-                    let (request, stream) = match resolver.resolve_request().await {
-                        Ok(pair) => pair,
-                        // Scoped to this stream by construction. h3 has already
-                        // done whatever the stream needed — a `431` for an
-                        // oversized header block, a reset for one that ended
-                        // before its headers — and the connection is untouched.
-                        //
-                        // The genuinely connection-fatal case is not lost by
-                        // handling it here: h3 records it on the shared
-                        // connection state, so the next `accept` above returns
-                        // it and the `Err` arm ends the connection then. That
-                        // path is also *better* than the `?` was, because it
-                        // lets h3 emit the real code — H3_FRAME_UNEXPECTED,
-                        // say — where dropping the connection sent
-                        // H3_NO_ERROR for what was actually a protocol
-                        // violation.
-                        Err(e) => {
+                    let _state = state;
+                    // Dropping the resolver rejects the stream, so a deadline or
+                    // a closing connection here leaks nothing. An error is
+                    // scoped to this stream: h3 records a connection-fatal one
+                    // on the shared state, and the next `accept` returns it.
+                    let resolve = async {
+                        let resolve = resolver.resolve_request();
+                        if header_timeout > 0 {
+                            tokio::time::timeout(Duration::from_millis(header_timeout), resolve)
+                                .await
+                        } else {
+                            Ok(resolve.await)
+                        }
+                    };
+                    let resolved = tokio::select! {
+                        biased;
+                        _ = shutting(&mut closed) => return,
+                        resolved = resolve => resolved,
+                    };
+                    let (request, mut stream) = match resolved {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => {
                             tracing::debug!(error = %e, "http3 request headers failed");
                             return;
                         }
+                        Err(_) => {
+                            tracing::debug!("http3 request headers timed out");
+                            return;
+                        }
                     };
-                    if let Err(e) = serve_request(app, request, stream, peer, handlers, quic).await
-                    {
+                    if !busy.headers_read() {
+                        stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                        return;
+                    }
+                    let served = serve_request(
+                        app, request, stream, peer, handlers, quic, closed, tracker, memory,
+                    );
+                    if let Err(e) = served.await {
                         tracing::debug!(error = %e, "http3 request failed");
                     }
                 });
             }
-            // The peer closed the connection cleanly.
-            Ok(None) => return Ok(()),
-            Err(e) => return Err(e.into()),
+            _ = watched.changed() => {}
+            // Nothing was ever dispatched here and the room is needed: a
+            // GOAWAY, every request rejected, and no long goodbye.
+            _ = account.evicted() => {
+                load.send_modify(|l| l.closed = true);
+                let goodbye = async {
+                    if h3.shutdown(0).await.is_ok() {
+                        // Lets the request tasks reset their streams.
+                        let _ = watched.wait_for(|l| l.pending == 0).await;
+                        flush(&quic, patience).await;
+                    }
+                };
+                let _ = tokio::time::timeout(EVICT_LINGER, goodbye).await;
+                return Ok(());
+            }
+            // Idle, or idle enough to make room: the same graceful close.
+            _ = async { tokio::select! { _ = idle => {}, _ = account.retired() => {} } }, if !closing => {
+                // Unless a request became active meanwhile. One whose headers
+                // are still unread does not keep the connection.
+                let close = load.send_if_modified(|l| {
+                    l.closed = l.active == 0;
+                    l.closed
+                });
+                if close {
+                    closing = true;
+                    within_write_timeout(patience, h3.shutdown(0)).await??;
+                }
+            }
+            _ = fired(&mut draining), if !closing => {
+                closing = true;
+                // What has not been dispatched by now never will be.
+                load.send_modify(|l| l.closed = true);
+                within_write_timeout(patience, h3.shutdown(0)).await??;
+            }
+        }
+    }
+
+    // Dropping `h3` closes the connection at once, so it waits for the peer to
+    // have everything, and then for the peer to close by itself.
+    flush(&quic, patience).await;
+    let _ = tokio::time::timeout(GOAWAY_LINGER, quic.closed()).await;
+    drop(h3);
+    Ok(())
+}
+
+/// A connection's standing with the server's memory budget.
+struct Memory {
+    account: budget::Account,
+    /// Set once its windows have been widened.
+    wide: Arc<OnceLock<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Memory {
+    /// Give the connection [`LARGE_WINDOW`], if one of the few is free. Kept
+    /// for its life: credit once advertised cannot be taken back.
+    fn widen(&self, connection: &quinn::Connection) {
+        if self.wide.get().is_some() {
+            return;
+        }
+        if let Some(leave) = self.account.widen() {
+            let _ = self.wide.set(leave);
+            connection.set_receive_window(LARGE_WINDOW.into());
+            connection.set_send_window(LARGE_WINDOW.into());
+        }
+    }
+}
+
+/// Bound one write by `write_timeout_ms`; `0` leaves it unbounded.
+async fn within_write_timeout<F: Future>(ms: u64, write: F) -> io::Result<F::Output> {
+    if ms == 0 {
+        return Ok(write.await);
+    }
+    tokio::time::timeout(Duration::from_millis(ms), write)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "write_timeout_ms elapsed"))
+}
+
+/// The sending half of a request stream.
+///
+/// Dropped before [`finish`](Reply::finish) succeeds — an error, a write
+/// timeout, a panic in the response body — it resets the stream. quinn would
+/// otherwise finish it on drop, and a truncated body would look complete.
+struct Reply<S: h3::quic::SendStream<Bytes>> {
+    stream: h3::server::RequestStream<S, Bytes>,
+    write_timeout_ms: u64,
+    finished: bool,
+}
+
+impl<S: h3::quic::SendStream<Bytes>> Reply<S> {
+    async fn head(&mut self, head: http::Response<()>) -> Result<(), BoxError> {
+        let write = self.stream.send_response(head);
+        within_write_timeout(self.write_timeout_ms, write).await??;
+        Ok(())
+    }
+
+    async fn data(&mut self, mut bytes: Bytes) -> Result<(), BoxError> {
+        while !bytes.is_empty() {
+            let piece = bytes.split_to(bytes.len().min(WRITE_PIECE));
+            let write = self.stream.send_data(piece);
+            within_write_timeout(self.write_timeout_ms, write).await??;
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<(), BoxError> {
+        let write = self.stream.finish();
+        within_write_timeout(self.write_timeout_ms, write).await??;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl<S: h3::quic::SendStream<Bytes>> Drop for Reply<S> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
         }
     }
 }
 
 /// Answer one HTTP/3 request.
+///
+/// Admission as on TCP: the declared size, the connection's place and the
+/// server's, all before any of the body is read. The body then streams to the
+/// pipeline, so authentication and per-route limits apply to it as they do
+/// there.
+#[allow(clippy::too_many_arguments)]
 async fn serve_request<S>(
     app: App,
     request: Request<()>,
-    mut stream: h3::server::RequestStream<S, Bytes>,
+    stream: h3::server::RequestStream<S, Bytes>,
     peer: SocketAddr,
     handlers: Option<Arc<tokio::sync::Semaphore>>,
     connection: quinn::Connection,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    mut closing: watch::Receiver<Load>,
+    tracker: Tracker,
+    memory: Memory,
+) -> Result<(), BoxError>
 where
-    S: h3::quic::BidiStream<Bytes>,
+    S: h3::quic::BidiStream<Bytes> + 'static,
+    S::SendStream: Send + 'static,
+    S::RecvStream: Send + 'static,
 {
+    let (send, mut recv) = stream.split();
+    let mut reply = Reply {
+        stream: send,
+        write_timeout_ms: app.config().write_timeout_ms,
+        finished: false,
+    };
     let (parts, _) = request.into_parts();
     let max_body = app.config().max_body_bytes;
 
@@ -571,38 +1138,25 @@ where
             field,
             "rejected an http3 request with a connection-specific field"
         );
-        return send_status(&app, &mut stream, http::StatusCode::BAD_REQUEST).await;
+        return send_status(&app, &mut reply, StatusCode::BAD_REQUEST).await;
     }
+
+    // As on TCP: every Content-Length the same, and digits only.
+    let Ok(declared) = content_length(&parts.headers) else {
+        return send_status(&app, &mut reply, StatusCode::BAD_REQUEST).await;
+    };
 
     // Refuse a body the client has already declared too large, before a byte of
     // it is read — the same check the TCP path makes for the same reason.
-    // `read_body` below refuses at the chunk that crosses the cap, which bounds
-    // what is held but still accepts and buffers everything up to it.
-    // `Content-Length` is the client's own statement of size, so refusing on it
-    // costs one header lookup and no buffering at all. A body that declares
-    // nothing is still bounded by the cap when it is read.
-    let declared: Option<u64> = parts
-        .headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if let Some(declared) = declared {
-        if declared > max_body as u64 {
-            return send_status(&app, &mut stream, http::StatusCode::PAYLOAD_TOO_LARGE).await;
-        }
+    if declared.is_some_and(|declared| declared > max_body as u64) {
+        return send_status(&app, &mut reply, StatusCode::PAYLOAD_TOO_LARGE).await;
     }
 
-    // The deadline has to start here, not after the body has arrived. Reading
-    // the body is the attacker-controlled phase — a client can dribble one byte
-    // and stop — and wrapping only the handler left exactly that phase
-    // unbounded, which the TCP path does not do.
+    // One deadline for the wait, the body and the handler.
     let deadline = crate::run::deadline(app.config().request_timeout_ms);
 
-    // The connection's own place first, and before the body is read: the app has
-    // then not read a queued request's body (quinn still buffers it), and one
-    // its client resets meanwhile fails that read and never starts. h3 does not
-    // report a STOP_SENDING, so a client that only stops listening after its
-    // upload arrived is not seen.
+    // The connection's own place first. h3 does not report a STOP_SENDING, so a
+    // client that only stops listening after its upload arrived is not seen.
     let place = match handlers {
         Some(handlers) => {
             let wait = async {
@@ -614,75 +1168,72 @@ where
             let waited = tokio::select! {
                 // A closed connection has no one left to answer.
                 _ = connection.closed() => return Ok(()),
+                // Not dispatched, so the client may retry it elsewhere.
+                _ = shutting(&mut closing) => {
+                    reply.stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                    reply.finished = true;
+                    return Ok(());
+                }
                 waited = wait => waited,
             };
             match waited {
                 // Only fails on a closed semaphore, and nothing closes these.
                 Ok(place) => place.ok(),
                 Err(_) => {
-                    return send_status(&app, &mut stream, http::StatusCode::REQUEST_TIMEOUT).await;
+                    return send_status(&app, &mut reply, StatusCode::REQUEST_TIMEOUT).await;
                 }
             }
         }
         None => None,
     };
 
-    let read = async { read_body(&mut stream, max_body, declared).await };
-    let read = match deadline {
-        Some(at) => match tokio::time::timeout_at(at, read).await {
-            Ok(r) => r,
-            Err(_) => {
-                return send_status(&app, &mut stream, http::StatusCode::REQUEST_TIMEOUT).await;
-            }
-        },
-        None => read.await,
+    let total = match app.requests().map(|r| r.try_acquire_owned()) {
+        Some(Ok(total)) => Some(total),
+        Some(Err(_)) => {
+            crate::engine::warn_full();
+            return send_status(&app, &mut reply, StatusCode::SERVICE_UNAVAILABLE).await;
+        }
+        None => None,
     };
 
-    let body = match read {
-        Ok(body) => body,
-        Err(BodyRefused::TooLarge) => {
-            return send_status(&app, &mut stream, http::StatusCode::PAYLOAD_TOO_LARGE).await;
-        }
-        // Reset rather than a 400, and the reason is what can actually reach
-        // the peer. The stream failed while we were reading it, so in the
-        // common case the peer has already reset its side — and a client that
-        // resets a request stream is cancelling it, which under RFC 9114 §4.1
-        // means it also stops reading the response. A status written into that
-        // is discarded, and when the failure was a `ConnectionError` there is
-        // no connection left to write it to at all. A 400 would therefore be a
-        // status this server believes it sent and the client never saw.
-        //
-        // Returning without resetting is not an option either, for the reason
-        // spelled out on the streamed-response arm below: the `RequestStream`
-        // is dropped on the way out and quinn finishes a stream when it drops,
-        // so the peer would get a clean FIN. Resetting first is what wins that
-        // race, and H3_REQUEST_INCOMPLETE is the code RFC 9114 defines for
-        // exactly this — "the client's stream terminated without containing a
-        // fully-formed request".
-        //
-        // The part that matters most is above this line rather than in it: we
-        // return before the handler is spawned, so the handler never runs
-        // and never commits half a payload. Refusing the stream is the report;
-        // not dispatching is the fix.
-        // A 400 rather than a stream error, and rather than the reset the arm
-        // below uses. The peer finished cleanly and is still reading its
-        // response, so the objection reaches it — which is the very thing the
-        // reset arm says is not true of a cancelled stream. It also matches what
-        // HTTP/1.1 does with the same request. Not followed by `stop_stream`:
-        // `send_status` finishes the stream, and a reset after it can destroy the
-        // response before it is acknowledged.
-        Err(BodyRefused::Truncated { declared, got }) => {
-            tracing::debug!(
-                declared,
-                got,
-                "http3 request body did not match its content-length"
-            );
-            return send_status(&app, &mut stream, http::StatusCode::BAD_REQUEST).await;
-        }
-        Err(BodyRefused::Incomplete(e)) => {
-            tracing::debug!(error = %e, "http3 request body ended before it was complete");
-            stream.stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+    // The last point at which memory can refuse it: once dispatched, nothing
+    // is taken back.
+    let Some(reserved) = memory.account.admit() else {
+        reply
+            .stream
+            .stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+        reply.finished = true;
+        return Ok(());
+    };
+
+    // A request its client reset while it was queued never starts. This looks
+    // only at what has already arrived.
+    let first = match recv.recv_data().now_or_never() {
+        Some(Err(e)) => {
+            tracing::debug!(error = %e, "http3 request was reset before it was dispatched");
             return Ok(());
+        }
+        Some(Ok(chunk)) => Some(chunk.map(|mut c| c.copy_to_bytes(c.remaining()))),
+        None => None,
+    };
+
+    let small = u64::from(SMALL_WINDOW);
+    let empty = matches!(first, Some(None));
+    if !empty && declared.is_none_or(|n| n > small) {
+        memory.widen(&connection);
+    }
+
+    let reset = Arc::new(AtomicBool::new(false));
+    let body = body_stream(recv, first, max_body, declared, reset.clone());
+    let upload = Arc::new(crate::engine::Upload {
+        answered: AtomicBool::new(false),
+        chunks: std::sync::Mutex::new(Some(body)),
+    });
+    let body = match deadline {
+        Some(at) => crate::engine::until(upload.clone(), at),
+        None => {
+            let chunks = upload.chunks.lock().ok().and_then(|mut slot| slot.take());
+            chunks.unwrap_or_else(|| Box::pin(futures_util::stream::empty()))
         }
     };
 
@@ -716,22 +1267,14 @@ where
         }
     }
 
-    let total = match app.requests().map(|r| r.try_acquire_owned()) {
-        Some(Ok(total)) => Some(total),
-        Some(Err(_)) => {
-            crate::engine::warn_full();
-            return send_status(&app, &mut stream, http::StatusCode::SERVICE_UNAVAILABLE).await;
-        }
-        None => None,
-    };
-
     let call = crate::call::Call::new(
         parts.method.clone(),
         normalise_uri(&parts.uri, &parts.method),
         headers,
-        body,
-    );
-    // It may have closed while the body was read, or as the place came free.
+        Bytes::new(),
+    )
+    .with_body_stream(body);
+    // It may have closed as the place came free.
     if connection.close_reason().is_some() {
         return Ok(());
     }
@@ -740,14 +1283,119 @@ where
     // stops the handler. `Err` has not been through the pipeline; `send_response`
     // hardens it.
     let process = app.clone().process_call(call, extensions);
-    let response = crate::run::run(process, deadline, (place, total))
-        .await
-        .unwrap_or_else(|status| {
+    let response = match crate::run::run(process, deadline, (place, total, tracker)).await {
+        Ok(response) => {
+            upload.answered.store(true, Ordering::Relaxed);
+            response
+        }
+        Err(status) => {
+            // Stops the upload an abandoned handler is no longer going to get.
+            if let Ok(mut slot) = upload.chunks.lock() {
+                slot.take();
+            }
             crate::response::Response::text(status.canonical_reason().unwrap_or_default())
                 .with_status(status)
-        });
+        }
+    };
 
-    send_response(&app, &mut stream, response, parts.method == Method::HEAD).await
+    // The whole response is in memory from now, whether or not it can be sent.
+    let _held = match &response.body {
+        Body::Bytes(bytes) => Some(memory.account.respond(bytes.len())),
+        Body::Stream(_) => None,
+    };
+    drop(reserved);
+
+    // The client cancelled its upload: a status would claim the server answered
+    // a request it never had.
+    if reset.load(Ordering::Relaxed) {
+        reply
+            .stream
+            .stop_stream(h3::error::Code::H3_REQUEST_INCOMPLETE);
+        return Ok(());
+    }
+
+    let size = http_body::Body::size_hint(&response.body);
+    if size.upper().is_none_or(|n| n > small) {
+        memory.widen(&connection);
+    }
+
+    let head_only = parts.method == Method::HEAD;
+    send_response(&app, &mut reply, response, head_only, &memory.account).await
+}
+
+/// The request's `Content-Length`, if it has one.
+fn content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut values = headers.get_all(http::header::CONTENT_LENGTH).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let digits = !first.is_empty() && first.as_bytes().iter().all(u8::is_ascii_digit);
+    if !digits || values.any(|other| other != first) {
+        return Err(());
+    }
+    let parsed = first.to_str().ok().and_then(|v| v.parse().ok());
+    parsed.map(Some).ok_or(())
+}
+
+/// The request body as the pipeline reads it, held to `max_body` and to the
+/// request's own `Content-Length`.
+///
+/// A body cut short is an error, never a shorter body. `reset` records that the
+/// stream itself failed.
+fn body_stream<R>(
+    recv: h3::server::RequestStream<R, Bytes>,
+    first: Option<Option<Bytes>>,
+    max_body: usize,
+    declared: Option<u64>,
+    reset: Arc<AtomicBool>,
+) -> crate::call::BodyStream
+where
+    R: h3::quic::RecvStream + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let state = Some((recv, first, 0usize));
+    let chunks = futures_util::stream::unfold(state, move |state| {
+        let reset = reset.clone();
+        async move {
+            let (mut recv, first, seen) = state?;
+            let mut next = match first {
+                Some(read) => Ok(read),
+                None => recv
+                    .recv_data()
+                    .await
+                    .map(|c| c.map(|mut c| c.copy_to_bytes(c.remaining()))),
+            };
+            // h3 ends the body at a second HEADERS frame and reads no further,
+            // so read on: anything after the trailers is an error, not silence.
+            if matches!(next, Ok(None)) {
+                if let Err(e) = recv.recv_trailers().await {
+                    next = Err(e);
+                }
+            }
+            let error = match next {
+                Ok(Some(chunk)) => {
+                    let seen = seen.saturating_add(chunk.len());
+                    if seen <= max_body {
+                        return Some((Ok(chunk), Some((recv, None, seen))));
+                    }
+                    crate::Error::new(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+                }
+                // `!=` rather than `<`: a body longer than declared is the
+                // request-smuggling shape.
+                Ok(None) if declared.is_some_and(|n| n != seen as u64) => {
+                    crate::Error::bad_request("request body did not match its content-length")
+                }
+                Ok(None) => return None,
+                Err(e) => {
+                    reset.store(true, Ordering::Relaxed);
+                    crate::Error::bad_request(format!("error reading request body: {e}"))
+                }
+            };
+            Some((Err(error), None))
+        }
+    });
+    // Fused: `unfold` panics when polled again after it has ended.
+    Box::pin(chunks.fuse())
 }
 
 /// Answer with a bare status and nothing else, hardened like any other reply.
@@ -757,118 +1405,14 @@ where
 /// that would otherwise add them never runs for a request that was never
 /// dispatched. Funnelled through one function so the next refusal added to
 /// `serve_request` cannot forget.
-async fn send_status<S>(
-    app: &App,
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    status: http::StatusCode,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+async fn send_status<S>(app: &App, reply: &mut Reply<S>, status: StatusCode) -> Result<(), BoxError>
 where
-    S: h3::quic::BidiStream<Bytes>,
+    S: h3::quic::SendStream<Bytes>,
 {
     let mut response = http::Response::builder().status(status).body(())?;
     app.apply_security_headers(response.headers_mut(), true);
-    stream.send_response(response).await?;
-    stream.finish().await?;
-    Ok(())
-}
-
-/// Why a request body was not handed to the pipeline.
-enum BodyRefused {
-    /// The request body exceeded the server's cap.
-    TooLarge,
-    /// The stream failed before the body was whole, so what was read is a
-    /// fragment of a request rather than a request.
-    Incomplete(h3::error::StreamError),
-    /// The body ended cleanly at a length the client's own `Content-Length` says
-    /// it should not have.
-    ///
-    /// Distinct from `Incomplete`: the peer finished its side deliberately and is
-    /// still reading, so unlike a reset this one can be told what was wrong.
-    Truncated { declared: u64, got: u64 },
-}
-
-/// Read a request body, refusing one past `max_body` and one cut short.
-///
-/// Counted as it arrives rather than collected and then measured, so an
-/// oversized body is refused at the chunk that crosses the line instead of
-/// after all of it has been held in memory.
-///
-/// # Why this buffers where the TCP engine streams
-///
-/// Deliberately, and not because streaming was overlooked. Collecting the body
-/// before dispatch is what lets a truncated one be refused *without the handler
-/// ever running*, which is the guarantee the `Incomplete` arm below exists for:
-/// a peer that announces 5000 bytes, sends 1200 and resets has sent a fragment,
-/// and a fragment is undetectable after the fact because a truncated body is a
-/// well-formed shorter body.
-///
-/// The TCP path hands the handler a stream instead, so there the truncation
-/// surfaces mid-handler — after any side effect it has on the bytes it already
-/// read. `Call::body_stream` says as much: exceeding the cap "surfaces as an
-/// error item in the stream rather than a `413`, because the response has
-/// usually begun by then". This transport is the stricter of the two, and the
-/// cost is memory: one `max_body_bytes` per in-flight request.
-///
-/// That cost is bounded rather than removed. `TransportLimits::max_streams`
-/// caps the requests a connection may have in flight, so bodies still being
-/// collected come to at most
-/// `max_body_bytes × h2_max_concurrent_streams × max_connections`. A handler can
-/// keep its body after its connection has ended, so what handlers hold is
-/// bounded by `max_in_flight_requests × max_body_bytes` instead. Every term is
-/// configurable, and a declared oversize is refused in `serve_request` before a
-/// byte is buffered.
-///
-/// Converting this to a stream would level the two transports down to the
-/// weaker guarantee. If the asymmetry is worth closing, close it the other way.
-async fn read_body<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    max_body: usize,
-    declared: Option<u64>,
-) -> Result<Bytes, BodyRefused>
-where
-    S: h3::quic::BidiStream<Bytes>,
-{
-    let mut buf = bytes::BytesMut::new();
-    // `recv_data` has three outcomes and they have to stay three. This was a
-    // `while let Ok(Some(..))`, which is only two: a chunk, or the loop ends.
-    // The clean end of body and a stream that failed both fell into "the loop
-    // ends", so a body cut short — a peer that announced 5000 bytes, sent
-    // 1200, then RESET_STREAM, which surfaces here as
-    // `StreamError::RemoteTerminate` — was returned as `Ok` and dispatched as
-    // if the whole request had arrived. The handler ran, committed whatever
-    // side effect it has on a fragment of the payload, and answered 200. That
-    // is the failure mode the caller cannot detect afterwards, because a
-    // truncated body is a well-formed shorter body.
-    loop {
-        match stream.recv_data().await {
-            Ok(Some(mut chunk)) => {
-                let piece = chunk.copy_to_bytes(chunk.remaining());
-                if buf.len() + piece.len() > max_body {
-                    return Err(BodyRefused::TooLarge);
-                }
-                buf.extend_from_slice(&piece);
-            }
-            // The peer finished its side of the stream. That makes the body
-            // *complete*, which is not the same as whole: a clean FIN after 1200
-            // bytes of a declared 5000 is exactly the fragment the `Incomplete`
-            // arm below exists to refuse, arriving by the one route that used to
-            // be taken as proof of wholeness. Measured, this transport served it
-            // as a 200 where HTTP/1.1 answered 400.
-            //
-            // `!=` rather than `<`, so a body longer than its declaration is
-            // caught too — that disagreement is the request-smuggling shape the
-            // TCP path refuses outright, and there is no reading of it that makes
-            // one of the two numbers right.
-            Ok(None) => {
-                let got = buf.len() as u64;
-                return match declared {
-                    Some(n) if n != got => Err(BodyRefused::Truncated { declared: n, got }),
-                    _ => Ok(buf.freeze()),
-                };
-            }
-            Err(e) => return Err(BodyRefused::Incomplete(e)),
-        }
-    }
+    reply.head(response).await?;
+    reply.finish().await
 }
 
 /// HTTP/3 always carries an absolute-form target, TCP requests usually do not.
@@ -894,12 +1438,13 @@ fn normalise_uri(uri: &Uri, method: &Method) -> Uri {
 /// Write a [`Response`](crate::Response) out over an h3 stream.
 async fn send_response<S>(
     app: &App,
-    stream: &mut h3::server::RequestStream<S, Bytes>,
+    reply: &mut Reply<S>,
     response: crate::Response,
     head_only: bool,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    account: &budget::Account,
+) -> Result<(), BoxError>
 where
-    S: h3::quic::BidiStream<Bytes>,
+    S: h3::quic::SendStream<Bytes>,
 {
     let mut builder = http::Response::builder().status(response.status);
     if let Some(headers) = builder.headers_mut() {
@@ -926,55 +1471,26 @@ where
         // rather than in `serve_request`'s happy path.
         app.apply_security_headers(headers, true);
     }
-    stream.send_response(builder.body(())?).await?;
+    reply.head(builder.body(())?).await?;
 
     if !head_only {
         match response.body {
-            Body::Bytes(bytes) => {
-                if !bytes.is_empty() {
-                    stream.send_data(bytes).await?;
-                }
-            }
+            Body::Bytes(bytes) => reply.data(bytes).await?,
             Body::Stream(mut chunks) => {
                 use futures_util::StreamExt;
                 // Forwarded chunk by chunk, so a streamed response stays
-                // streamed over h3 instead of being collected to send it.
+                // streamed. An error, like a panic, leaves `reply` unfinished,
+                // which resets the stream.
                 while let Some(chunk) = chunks.next().await {
-                    match chunk {
-                        Ok(bytes) => stream.send_data(bytes).await?,
-                        // The body failed partway. There is no status left to
-                        // change, so the honest signal is an incomplete
-                        // stream: reset it rather than finishing cleanly and
-                        // claiming the truncated body was the whole thing.
-                        //
-                        // Returning without resetting did the opposite of what
-                        // this comment promised. It skips the `finish` below,
-                        // but the `RequestStream` is owned by this task and is
-                        // dropped on the way out — and quinn's `SendStream`
-                        // finishes the stream when it drops. The peer got a
-                        // clean FIN and a truncated body it could not tell
-                        // apart from the whole one: three records of a hundred,
-                        // stored as the complete answer. Over HTTP/1.1 and
-                        // HTTP/2 the same handler surfaces the error to hyper,
-                        // which aborts.
-                        //
-                        // Resetting first is what wins the race: after
-                        // `stop_stream` the drop-time finish fails with
-                        // `ClosedStream`, which quinn ignores, so RESET_STREAM
-                        // is what reaches the peer.
-                        Err(e) => {
-                            tracing::debug!(error = %e, "http3 response body failed mid-stream");
-                            stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
-                            return Ok(());
-                        }
-                    }
+                    let chunk = chunk?;
+                    let _held = account.respond(chunk.len());
+                    reply.data(chunk).await?;
                 }
             }
         }
     }
 
-    stream.finish().await?;
-    Ok(())
+    reply.finish().await
 }
 
 /// The fields RFC 9114 §4.2 bans from an HTTP/3 message.
@@ -1170,5 +1686,183 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// The memory budget as a client sees it, with one small enough to fill.
+#[cfg(test)]
+#[path = "../tests/support/raw_h3.rs"]
+mod raw_h3;
+
+#[cfg(test)]
+mod budget_wire {
+    use super::raw_h3::{
+        self, connect, connect_window, frame, get, is_ok, open, outcome, pki, Client, Outcome, Pki,
+        REJECTED,
+    };
+    use super::*;
+    use crate::{Call, Churust};
+    use tokio::sync::Semaphore;
+
+    /// What an idle connection is charged.
+    const IDLE: usize = CONNECTION_STATE + 2 * SMALL_WINDOW as usize;
+
+    fn start_small(limit: usize, gate: &Arc<Semaphore>) -> (SocketAddr, Pki) {
+        let pki = pki();
+        let gate = gate.clone();
+        let app = Churust::server()
+            .routing(move |r| {
+                r.get("/", |_c: Call| async { "hi" });
+                r.get("/receipt", |_c: Call| async { "r".repeat(30_000) });
+                let held = gate.clone();
+                r.get("/pay", move |_c: Call| {
+                    let gate = held.clone();
+                    async move {
+                        let _open = gate.acquire().await.unwrap();
+                        "r".repeat(30_000)
+                    }
+                });
+                r.get("/big", |_c: Call| async { "x".repeat(200 << 10) });
+                r.get("/slow", move |_c: Call| {
+                    let gate = gate.clone();
+                    async move {
+                        let _open = gate.acquire().await.unwrap();
+                        "done"
+                    }
+                });
+            })
+            .build();
+        let mut server =
+            Http3Server::bind("127.0.0.1:0".parse().unwrap(), raw_h3::quic_config(&pki)).unwrap();
+        server.budget = Budget::new(limit, limit);
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(server.serve(app));
+        (addr, pki)
+    }
+
+    async fn pause() {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn closed(client: &Client) -> bool {
+        tokio::time::timeout(Duration::from_secs(3), client.quic.closed())
+            .await
+            .is_ok()
+    }
+
+    /// Four idle connections' worth: the fourth does not fit.
+    const FOUR: usize = 4 * IDLE;
+
+    #[tokio::test]
+    async fn the_oldest_idle_connection_makes_room_and_its_request_is_rejected() {
+        let (addr, pki) = start_small(FOUR, &Arc::new(Semaphore::new(0)));
+        let mut oldest = connect(addr, &pki, 100).await;
+        let (_send, unfinished) = open(&oldest, &[0x01]).await;
+        pause().await;
+        let _second = connect(addr, &pki, 100).await;
+        let _third = connect(addr, &pki, 100).await;
+        pause().await;
+        assert!(oldest.quic.close_reason().is_none());
+        let fourth = connect(addr, &pki, 100).await;
+        assert_eq!(outcome(unfinished).await, Outcome::Reset(REJECTED));
+        assert_eq!(oldest.goaway.recv().await, Some(4));
+        assert!(closed(&oldest).await);
+        let got = outcome(get(&fourth, "/").await).await;
+        assert!(is_ok(&got, "hi"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_with_a_running_handler_is_not_evicted() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (addr, pki) = start_small(FOUR, &gate);
+        let busy = connect(addr, &pki, 100).await;
+        let answer = get(&busy, "/slow").await;
+        pause().await;
+        let older = connect(addr, &pki, 100).await;
+        pause().await;
+        let mut newer = Vec::new();
+        for _ in 0..3 {
+            newer.push(connect(addr, &pki, 100).await);
+        }
+        assert!(closed(&older).await);
+        assert!(busy.quic.close_reason().is_none());
+        gate.add_permits(1);
+        let got = outcome(answer).await;
+        assert!(is_ok(&got, "done"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn unfinished_header_bytes_are_charged() {
+        let (addr, pki) = start_small(FOUR, &Arc::new(Semaphore::new(0)));
+        let first = connect(addr, &pki, 100).await;
+        pause().await;
+        let _second = connect(addr, &pki, 100).await;
+        let third = connect(addr, &pki, 100).await;
+        pause().await;
+        assert!(first.quic.close_reason().is_none());
+        // A header block of 30 KiB, one byte short, four times over.
+        let mut head = frame(1, &vec![0; 30 << 10]);
+        head.pop();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(open(&third, &head).await);
+        }
+        assert!(closed(&first).await);
+    }
+
+    fn complete(outcome: &Outcome) -> bool {
+        matches!(outcome, Outcome::Answered(bytes) if bytes.len() > 30_000)
+    }
+
+    /// No attacker: more clients than the budget holds, all answered late.
+    #[tokio::test]
+    async fn a_dispatched_request_gets_its_whole_response_however_full_the_budget() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (addr, pki) = start_small(16 * IDLE, &gate);
+        let mut sent = Vec::new();
+        for _ in 0..40 {
+            let client = connect_window(addr, &pki, 100, 4096).await;
+            let answer = get(&client, "/pay").await;
+            sent.push((client, answer));
+        }
+        pause().await;
+        gate.add_permits(40);
+        pause().await;
+        let mut answered = 0;
+        for (_client, answer) in sent {
+            match outcome(answer).await {
+                Outcome::Reset(REJECTED) => {}
+                got => {
+                    assert!(complete(&got), "{got:?}");
+                    answered += 1;
+                }
+            }
+        }
+        assert!(answered > 0);
+    }
+
+    #[tokio::test]
+    async fn one_slow_reader_neither_drops_answers_nor_locks_out_newcomers() {
+        let (addr, pki) = start_small(16 * IDLE, &Arc::new(Semaphore::new(0)));
+        let victim = connect_window(addr, &pki, 100, 1024).await;
+        let receipt = get(&victim, "/receipt").await;
+        let idle = connect(addr, &pki, 100).await;
+        pause().await;
+        let bad = connect_window(addr, &pki, 100, 1024).await;
+        let mut unread = Vec::new();
+        for _ in 0..40 {
+            unread.push(get(&bad, "/big").await);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pause().await;
+        for _ in 0..5 {
+            let newcomer = connect(addr, &pki, 100).await;
+            let got = outcome(get(&newcomer, "/").await).await;
+            assert!(is_ok(&got, "hi"), "{got:?}");
+        }
+        assert!(victim.quic.close_reason().is_none());
+        assert!(idle.quic.close_reason().is_none());
+        let got = outcome(receipt).await;
+        assert!(complete(&got), "{got:?}");
     }
 }

@@ -28,9 +28,8 @@ an empty one counts as unset.
 | `path_policy` | `"strict"` | `strict` \| `redirect` \| `collapse` |
 
 Header-read timeouts cover a connection from accept time, so a peer that
-connects and stays silent is still bounded (slow-loris protection). It does not
-apply to HTTP/3 — see [HTTP/3](../plugins/http3.md) for why, and for what bounds
-that transport instead.
+connects and stays silent is still bounded (slow-loris protection). Over HTTP/3
+it bounds each request stream's headers.
 
 ### Which transports a knob reaches
 
@@ -49,15 +48,6 @@ Two deliberate differences are worth knowing:
   connection has running. `0` removes the handler cap everywhere, but the stream
   limit only on HTTP/2: QUIC allocates against whatever cap is advertised, so
   HTTP/3 keeps the default.
-
-An HTTP/3 request body is collected before the request is dispatched, where the
-TCP path streams it to the handler. That is what lets a body truncated mid-flight
-be refused *without the handler running* on a fragment, and the cost is one
-`max_body_bytes` per request. Bodies still being collected are bounded by
-`max_body_bytes × h2_max_concurrent_streams × max_connections`. A handler can
-keep its body after its connection has ended, so bodies held by handlers are
-bounded by `max_in_flight_requests × max_body_bytes` (unbounded if
-`max_in_flight_requests` is `0`).
 
 ## `[tls]`
 

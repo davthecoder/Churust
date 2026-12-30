@@ -12,6 +12,7 @@ use crate::App;
 use std::io;
 use std::sync::Arc;
 use tokio_rustls::rustls::crypto::{aws_lc_rs, CryptoProvider};
+use tokio_rustls::rustls::server::{NoServerSessionStorage, ProducesTickets};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
@@ -56,7 +57,38 @@ pub(crate) fn acceptor(app: &App) -> io::Result<Option<TlsAcceptor>> {
     if config.alpn_protocols.is_empty() {
         Arc::make_mut(&mut config).alpn_protocols = default_alpn();
     }
+    // A resumed session skips the client verifier, and the engine cannot see
+    // whether there is one.
+    if !app.tls_resumption() {
+        disable_resumption(Arc::make_mut(&mut config));
+    }
     Ok(Some(TlsAcceptor::from(config)))
+}
+
+/// No session can be resumed, so every handshake runs the client verifier.
+pub(crate) fn disable_resumption(config: &mut ServerConfig) {
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+}
+
+/// rustls' own "never" ticketer is private.
+#[derive(Debug)]
+struct NoTickets;
+
+impl ProducesTickets for NoTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// HTTP/2 first, then HTTP/1.1; the order is the server's preference. Without
